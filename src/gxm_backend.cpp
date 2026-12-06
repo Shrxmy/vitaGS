@@ -309,7 +309,8 @@ void GxmBackend::begin_scene() {
         return;
     }
     impl_->vbuf_cursor = 0;
-    std::memset(impl_->display_bufs[impl_->back_idx], 0x18, kVitaDisplayStride * kVitaDisplayHeight * 4u);
+    // Note: PowerVR SGX is a tile-based deferred renderer (TBDR), so CPU memset on
+    // CDRAM won't reliably clear Vita3K/GPU tiles — we clear via a GPU quad/PS2 SPRITE!
     sceGxmBeginScene(
         impl_->context, 0, impl_->render_target, nullptr, nullptr,
         impl_->syncs[impl_->back_idx], &impl_->surfaces[impl_->back_idx], nullptr);

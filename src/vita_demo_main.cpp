@@ -71,8 +71,24 @@ int main() {
         const vitags::Vf128 p1 = vitags::vu_mat4_mul_vec(rot, vitags::Vf128::make(160.0f, 120.0f, 0.0f, 1.0f));
         const vitags::Vf128 p2 = vitags::vu_mat4_mul_vec(rot, vitags::Vf128::make(-160.0f, 120.0f, 0.0f, 1.0f));
 
-        // Build an authentic PS2 PACKED GIF packet: NLOOP=3, EOP=1, PRE=1, PRIM=TRIANGLE(3), NREG=2 (RGBAQ, XYZ2)
+        // 1) Clear the screen the authentic PS2 way: a fullscreen GS SPRITE (PRIM=6)!
+        //    Works identically on real PowerVR SGX tiles and Vita3K Vulkan.
         gif_buf.clear();
+        const uint64_t clear_tag_lo =
+            2ull                         // NLOOP = 2 vertices (top-left, bottom-right)
+            | (0ull << 15u)              // EOP = 0 (more packets follow!)
+            | (1ull << 46u)              // PRE = 1
+            | (6ull << 47u)              // PRIM = SPRITE (6)
+            | (0ull << 58u)              // FLG = PACKED (0)
+            | (2ull << 60u);             // NREG = 2 (RGBAQ, XYZ2)
+        push_qw(gif_buf, clear_tag_lo, 0x51ull);
+        // Dark slate background (#141824, PS2 alpha 0x80)
+        push_qw(gif_buf, 0x0000001800000014ull, 0x0000008000000024ull);
+        push_qw(gif_buf, make_xyz2_packed(0.0f, 0.0f), 0ull);
+        push_qw(gif_buf, 0x0000001800000014ull, 0x0000008000000024ull);
+        push_qw(gif_buf, make_xyz2_packed(640.0f, 448.0f), 0ull);
+
+        // 2) Build an authentic PS2 PACKED GIF packet: NLOOP=3, EOP=1, PRE=1, PRIM=TRIANGLE(3), NREG=2 (RGBAQ, XYZ2)
         const uint64_t tag_lo =
             3ull                         // NLOOP = 3 vertices
             | (1ull << 15u)              // EOP = 1
