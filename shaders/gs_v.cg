@@ -1,0 +1,15 @@
+// VitaGS — Native PS Vita PowerVR SGX Vertex Shader (CG)
+// Takes pre-projected PS2 GS vertices emitted by `vitags::GifParser` (28 bytes/vertex).
+
+void main(
+    float3 aPosition,
+    float2 aTexCoord,
+    float4 aColor,
+    float4 out vPosition : POSITION,
+    float2 out vTexCoord : TEXCOORD0,
+    float4 out vColor    : COLOR0
+) {
+    vPosition = float4(aPosition, 1.0f);
+    vTexCoord = aTexCoord;
+    vColor    = aColor;
+}

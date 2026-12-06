@@ -1,0 +1,11 @@
+build/
+build_host/
+build_vita/
+PROGRESS.md
+.vscode/
+*.vpk
+*.velf
+*.self
+*.gxp
+.DS_Store
+Thumbs.db

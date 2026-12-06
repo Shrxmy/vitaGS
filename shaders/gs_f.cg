@@ -1,0 +1,9 @@
+// VitaGS — Native PS Vita PowerVR SGX Fragment Shader (CG)
+// Phase 1 untextured Gouraud/flat PS2 GS shading (texture sampling added in Phase 2).
+
+float4 main(
+    float2 vTexCoord : TEXCOORD0,
+    float4 vColor    : COLOR0
+) : COLOR {
+    return vColor;
+}
