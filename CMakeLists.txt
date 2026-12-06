@@ -17,37 +17,10 @@ if(VITA)
 
     target_compile_options(vitags_core PRIVATE -O3 -mfpu=neon -Wall -Wextra -Werror)
 
-    # Compile CG shaders -> .gxp -> embeddable .o objects
-    set(SHADER_V_GXP "${CMAKE_CURRENT_BINARY_DIR}/gs_v.gxp")
-    set(SHADER_F_GXP "${CMAKE_CURRENT_BINARY_DIR}/gs_f.gxp")
-    set(SHADER_V_OBJ "${CMAKE_CURRENT_BINARY_DIR}/gs_v.o")
-    set(SHADER_F_OBJ "${CMAKE_CURRENT_BINARY_DIR}/gs_f.o")
-
-    add_custom_command(
-        OUTPUT "${SHADER_V_GXP}" "${SHADER_V_OBJ}"
-        COMMAND vita-psp2cgc -profile sce_vp_psp2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs_v.cg" -o "${SHADER_V_GXP}"
-        COMMAND arm-vita-eabi-objcopy -I binary -O elf32-littlearm -B arm
-                --rename-section .data=.rodata,alloc,load,readonly,data,contents
-                "${SHADER_V_GXP}" "${SHADER_V_OBJ}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs_v.cg"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-        COMMENT "Compiling VitaGS vertex shader (gs_v.cg -> gs_v.gxp)"
-    )
-    add_custom_command(
-        OUTPUT "${SHADER_F_GXP}" "${SHADER_F_OBJ}"
-        COMMAND vita-psp2cgc -profile sce_fp_psp2 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs_f.cg" -o "${SHADER_F_GXP}"
-        COMMAND arm-vita-eabi-objcopy -I binary -O elf32-littlearm -B arm
-                --rename-section .data=.rodata,alloc,load,readonly,data,contents
-                "${SHADER_F_GXP}" "${SHADER_F_OBJ}"
-        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gs_f.cg"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-        COMMENT "Compiling VitaGS fragment shader (gs_f.cg -> gs_f.gxp)"
-    )
-
     add_executable(VitaGS
         src/vita_demo_main.cpp
-        "${SHADER_V_OBJ}"
-        "${SHADER_F_OBJ}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/color_v_gxp.o"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/color_f_gxp.o"
     )
     target_compile_options(VitaGS PRIVATE -O3 -mfpu=neon -Wall -Wextra -Werror)
     target_link_libraries(VitaGS PRIVATE

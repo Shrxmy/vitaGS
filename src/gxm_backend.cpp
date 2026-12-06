@@ -20,9 +20,9 @@
 #include <cstddef>
 #include <cstring>
 
-// Precompiled CG shader binaries linked via objcopy / cmake custom command.
-extern const SceGxmProgram _binary_gs_v_gxp_start;
-extern const SceGxmProgram _binary_gs_f_gxp_start;
+// Precompiled GXM shaders from xerpi/libvita2d (MIT license, zero psp2cgc required).
+extern const SceGxmProgram color_v_gxp_start;
+extern const SceGxmProgram color_f_gxp_start;
 
 namespace vitags {
 
@@ -99,6 +99,7 @@ struct GxmBackend::Impl {
     SceGxmShaderPatcherId fragment_prog_id = nullptr;
     SceGxmVertexProgram *vertex_program = nullptr;
     SceGxmFragmentProgram *fragment_program = nullptr;
+    const SceGxmProgramParameter *wvp_param = nullptr;
 
     void *vdm_ring = nullptr;
     void *vertex_ring = nullptr;
@@ -257,14 +258,14 @@ bool GxmBackend::init(uint32_t max_vertices) {
     pp.fragmentUsseOffset        = pf_off;
     sceGxmShaderPatcherCreate(&pp, &impl_->patcher);
 
-    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &_binary_gs_v_gxp_start, &impl_->vertex_prog_id);
-    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &_binary_gs_f_gxp_start, &impl_->fragment_prog_id);
+    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &color_v_gxp_start, &impl_->vertex_prog_id);
+    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &color_f_gxp_start, &impl_->fragment_prog_id);
 
-    const SceGxmProgramParameter *p_pos = sceGxmProgramFindParameterByName(&_binary_gs_v_gxp_start, "aPosition");
-    const SceGxmProgramParameter *p_uv  = sceGxmProgramFindParameterByName(&_binary_gs_v_gxp_start, "aTexCoord");
-    const SceGxmProgramParameter *p_col = sceGxmProgramFindParameterByName(&_binary_gs_v_gxp_start, "aColor");
+    const SceGxmProgramParameter *p_pos = sceGxmProgramFindParameterByName(&color_v_gxp_start, "aPosition");
+    const SceGxmProgramParameter *p_col = sceGxmProgramFindParameterByName(&color_v_gxp_start, "aColor");
+    impl_->wvp_param                    = sceGxmProgramFindParameterByName(&color_v_gxp_start, "wvp");
 
-    SceGxmVertexAttribute attrs[3]{};
+    SceGxmVertexAttribute attrs[2]{};
     attrs[0].streamIndex    = 0;
     attrs[0].offset         = offsetof(VitaGsVertex, x);
     attrs[0].format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
@@ -272,26 +273,20 @@ bool GxmBackend::init(uint32_t max_vertices) {
     attrs[0].regIndex       = sceGxmProgramParameterGetResourceIndex(p_pos);
 
     attrs[1].streamIndex    = 0;
-    attrs[1].offset         = offsetof(VitaGsVertex, u);
-    attrs[1].format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
-    attrs[1].componentCount = 2;
-    attrs[1].regIndex       = sceGxmProgramParameterGetResourceIndex(p_uv);
-
-    attrs[2].streamIndex    = 0;
-    attrs[2].offset         = offsetof(VitaGsVertex, rgba);
-    attrs[2].format         = SCE_GXM_ATTRIBUTE_FORMAT_U8N;
-    attrs[2].componentCount = 4;
-    attrs[2].regIndex       = sceGxmProgramParameterGetResourceIndex(p_col);
+    attrs[1].offset         = offsetof(VitaGsVertex, rgba);
+    attrs[1].format         = SCE_GXM_ATTRIBUTE_FORMAT_U8N;
+    attrs[1].componentCount = 4;
+    attrs[1].regIndex       = sceGxmProgramParameterGetResourceIndex(p_col);
 
     SceGxmVertexStream stream{};
     stream.stride      = sizeof(VitaGsVertex);
     stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
 
     sceGxmShaderPatcherCreateVertexProgram(
-        impl_->patcher, impl_->vertex_prog_id, attrs, 3, &stream, 1, &impl_->vertex_program);
+        impl_->patcher, impl_->vertex_prog_id, attrs, 2, &stream, 1, &impl_->vertex_program);
     sceGxmShaderPatcherCreateFragmentProgram(
         impl_->patcher, impl_->fragment_prog_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-        SCE_GXM_MULTISAMPLE_NONE, nullptr, &_binary_gs_v_gxp_start, &impl_->fragment_program);
+        SCE_GXM_MULTISAMPLE_NONE, nullptr, &color_v_gxp_start, &impl_->fragment_program);
 
     // GPU dynamic vertex + sequential 16-bit index pool
     impl_->vbuf = static_cast<VitaGsVertex *>(gpu_alloc(
@@ -320,6 +315,19 @@ void GxmBackend::begin_scene() {
         impl_->syncs[impl_->back_idx], &impl_->surfaces[impl_->back_idx], nullptr);
     sceGxmSetVertexProgram(impl_->context, impl_->vertex_program);
     sceGxmSetFragmentProgram(impl_->context, impl_->fragment_program);
+
+    // GifParser already outputs clip-space NDC (-1..+1), so WVP is a clean 4x4 identity matrix!
+    if (impl_->wvp_param) {
+        static constexpr float kIdentity[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        void *uniform_buf = nullptr;
+        sceGxmReserveVertexDefaultUniformBuffer(impl_->context, &uniform_buf);
+        sceGxmSetUniformDataF(uniform_buf, impl_->wvp_param, 0, 16, kIdentity);
+    }
 }
 
 void GxmBackend::draw_triangles(const VitaGsVertex *vertices, size_t count) {
