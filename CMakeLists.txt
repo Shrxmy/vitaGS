@@ -21,6 +21,8 @@ if(VITA)
         src/vita_demo_main.cpp
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/color_v_gxp.o"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/color_f_gxp.o"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/texture_v_gxp.o"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/texture_f_gxp.o"
     )
     target_compile_options(VitaGS PRIVATE -O3 -mfpu=neon -Wall -Wextra -Werror)
     target_link_libraries(VitaGS PRIVATE

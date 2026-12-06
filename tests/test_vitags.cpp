@@ -78,11 +78,58 @@ void test_vu_mat4_transform() {
     std::cout << "[PASS] PS2 VU 4x4 matrix vector math\n";
 }
 
+void test_vram_image_upload_and_textured_batch() {
+    vitags::GifParser parser;
+    parser.context().fb_width  = 640.0f;
+    parser.context().fb_height = 448.0f;
+
+    std::vector<uint64_t> pkt;
+    // 1) A+D transfer setup: DBP=0x100 (byte 0x10000), DBW=1 (64px), 4x1 RGBA32 pixels
+    push_qw(pkt, 4ull | (1ull << 60u), 0xEull);
+    push_qw(pkt, (0x100ull << 32u) | (1ull << 48u), 0x50ull); // BITBLTBUF
+    push_qw(pkt, 0ull, 0x51ull);                              // TRXPOS (0,0)
+    push_qw(pkt, 4ull | (1ull << 32u), 0x52ull);              // TRXREG (4x1)
+    push_qw(pkt, 0ull, 0x53ull);                              // TRXDIR (Host->Local)
+
+    // 2) IMAGE packet: 1 qword = 4 RGBA32 pixels (R=0xAA, G=0xBB, B=0xCC, A=0x80 -> scaled to 0xFF)
+    push_qw(pkt, 1ull | (2ull << 58u), 0ull);
+    const uint64_t px = 0x80CCBBAAull;
+    push_qw(pkt, px | (px << 32u), px | (px << 32u));
+
+    // 3) Bind TEX0_1 (TBP0=0x100, TBW=1, TW=6 [64], TH=6 [64]) and draw a textured UV SPRITE
+    push_qw(pkt, 1ull | (1ull << 60u), 0xEull);
+    push_qw(pkt, 0x100ull | (1ull << 14u) | (6ull << 26u) | (6ull << 30u), 0x06ull);
+
+    const uint64_t prim = 6ull | (1ull << 4u) | (1ull << 8u); // SPRITE | TME | FST(UV)
+    push_qw(pkt, 2ull | (1ull << 15u) | (1ull << 46u) | (prim << 47u) | (2ull << 60u), 0x53ull);
+    push_qw(pkt, 0ull, 0ull); // UV (0, 0)
+    push_qw(pkt, 0x000080008000ull, 0ull); // XYZ2 (0, 0)
+    push_qw(pkt, (64ull * 16ull) | ((64ull * 16ull) << 32u), 0ull); // UV (64, 64)
+    push_qw(pkt, 0x000088008800ull, 0ull); // XYZ2 (128, 128)
+
+    parser.begin_frame();
+    const size_t consumed = parser.submit_packet(pkt.data(), pkt.size() * sizeof(uint64_t));
+    VGS_CHECK(consumed > 0u);
+    VGS_CHECK(parser.vram_generation() == 1u);
+    VGS_CHECK(parser.vram()[0x10000] == 0xAAu);
+    VGS_CHECK(parser.vram()[0x10001] == 0xBBu);
+    VGS_CHECK(parser.vram()[0x10002] == 0xCCu);
+    VGS_CHECK(parser.vram()[0x10003] == 0xFFu); // PS2 0x80 alpha scaled to 0xFF!
+    VGS_CHECK(parser.batches().size() == 1u);
+    VGS_CHECK(parser.batches()[0].textured);
+    VGS_CHECK(parser.batches()[0].tex.width == 64u);
+    VGS_CHECK(parser.batches()[0].tex.height == 64u);
+    VGS_CHECK(std::fabs(parser.vertices()[2].u - 1.0f) < 0.001f);
+    VGS_CHECK(std::fabs(parser.vertices()[2].v - 1.0f) < 0.001f);
+    std::cout << "[PASS] PS2 BITBLTBUF/IMAGE VRAM upload + TEX0_1 + UV normalization\n";
+}
+
 } // namespace
 
 int main() {
     test_packed_triangle_and_sprite();
     test_vu_mat4_transform();
+    test_vram_image_upload_and_textured_batch();
     std::cout << "ALL VITAGS HOST TESTS PASSED!\n";
     return 0;
 }

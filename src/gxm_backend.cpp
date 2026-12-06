@@ -1,11 +1,11 @@
 /*
  * VitaGS — Direct PS Vita `sceGxm` Hardware Renderer Implementation
  *
- * Compiled when targeting VitaSDK (`__vita__`). Zero external middleware:
- * talks straight to `SceGxm` + `SceDisplay` + `SceKernelMemmgr`.
+ * Supports both untextured PS2 GS geometry (`color_v/f`) and hardware-textured
+ * PS2 GS primitives (`texture_v/f` + `SceGxmTexture` cached from virtual VRAM).
  *
- * Credit: Follows VitaSDK's official `sceGxm` initialization patterns
- * (https://github.com/vitasdk/samples/tree/master/gxm).
+ * Credit: Uses VitaSDK `sceGxm` patterns and MIT-licensed precompiled shaders
+ * from Sergi Granell's `xerpi/libvita2d`.
  * License: MIT
  */
 
@@ -17,12 +17,14 @@
 #include <psp2/gxm.h>
 #include <psp2/kernel/sysmem.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 
-// Precompiled GXM shaders from xerpi/libvita2d (MIT license, zero psp2cgc required).
 extern const SceGxmProgram color_v_gxp_start;
 extern const SceGxmProgram color_f_gxp_start;
+extern const SceGxmProgram texture_v_gxp_start;
+extern const SceGxmProgram texture_f_gxp_start;
 
 namespace vitags {
 
@@ -30,6 +32,8 @@ namespace {
 
 constexpr uint32_t kDisplayBufferCount = 2u;
 constexpr uint32_t kDisplayMaxPendingSwaps = 1u;
+constexpr uint32_t kMaxTexDim = 1024u;
+constexpr uint32_t kTexStagingBytes = kMaxTexDim * kMaxTexDim * 4u; // 4 MiB GPU texture pool
 
 struct DisplayCallbackData {
     void *address;
@@ -50,8 +54,8 @@ void display_queue_callback(const void *callback_data) {
 
 void *gpu_alloc(SceKernelMemBlockType type, uint32_t size, SceGxmMemoryAttribFlags attribs, SceUID *out_uid) {
     const uint32_t aligned = (type == SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW)
-                                 ? ((size + 0x3FFFFu) & ~0x3FFFFu) // 256 KiB align for CDRAM
-                                 : ((size + 0xFFFu) & ~0xFFFu);    // 4 KiB align for LPDDR
+                                 ? ((size + 0x3FFFFu) & ~0x3FFFFu)
+                                 : ((size + 0xFFFu) & ~0xFFFu);
     SceUID uid = sceKernelAllocMemBlock("vitags_gpu", type, static_cast<int>(aligned), nullptr);
     if (uid < 0) {
         return nullptr;
@@ -88,6 +92,13 @@ void patcher_host_free(void * /*user_data*/, void *mem) {
     ::operator delete(mem);
 }
 
+static constexpr float kIdentityWvp[16] = {
+    1.0f, 0.0f, 0.0f, 0.0f,
+    0.0f, 1.0f, 0.0f, 0.0f,
+    0.0f, 0.0f, 1.0f, 0.0f,
+    0.0f, 0.0f, 0.0f, 1.0f,
+};
+
 } // namespace
 
 struct GxmBackend::Impl {
@@ -95,11 +106,27 @@ struct GxmBackend::Impl {
     SceGxmRenderTarget *render_target = nullptr;
     SceGxmShaderPatcher *patcher = nullptr;
 
-    SceGxmShaderPatcherId vertex_prog_id = nullptr;
-    SceGxmShaderPatcherId fragment_prog_id = nullptr;
-    SceGxmVertexProgram *vertex_program = nullptr;
-    SceGxmFragmentProgram *fragment_program = nullptr;
-    const SceGxmProgramParameter *wvp_param = nullptr;
+    // Untextured color pipeline
+    SceGxmShaderPatcherId color_v_id = nullptr;
+    SceGxmShaderPatcherId color_f_id = nullptr;
+    SceGxmVertexProgram *color_vp = nullptr;
+    SceGxmFragmentProgram *color_fp = nullptr;
+    const SceGxmProgramParameter *color_wvp = nullptr;
+
+    // Hardware-textured pipeline
+    SceGxmShaderPatcherId tex_v_id = nullptr;
+    SceGxmShaderPatcherId tex_f_id = nullptr;
+    SceGxmVertexProgram *tex_vp = nullptr;
+    SceGxmFragmentProgram *tex_fp = nullptr;
+    const SceGxmProgramParameter *tex_wvp = nullptr;
+
+    // GPU texture cache (single 4 MiB linear staging block for Phase 2)
+    uint8_t *tex_mem = nullptr;
+    SceUID tex_uid = -1;
+    SceGxmTexture active_gxm_tex{};
+    GsTextureDesc cached_tex_desc{};
+    uint32_t cached_vram_gen = 0xFFFFFFFFu;
+    bool has_cached_tex = false;
 
     void *vdm_ring = nullptr;
     void *vertex_ring = nullptr;
@@ -131,6 +158,58 @@ struct GxmBackend::Impl {
     SceUID ibuf_uid = -1;
     uint32_t max_vertices = 0;
     uint32_t vbuf_cursor = 0;
+
+    void bind_color_pipeline() {
+        sceGxmSetVertexProgram(context, color_vp);
+        sceGxmSetFragmentProgram(context, color_fp);
+        if (color_wvp) {
+            void *ubuf = nullptr;
+            sceGxmReserveVertexDefaultUniformBuffer(context, &ubuf);
+            sceGxmSetUniformDataF(ubuf, color_wvp, 0, 16, kIdentityWvp);
+        }
+    }
+
+    void bind_texture_pipeline(const GsTextureDesc &desc, uint32_t vram_gen, const std::vector<uint8_t> &vram) {
+        const uint32_t w = std::clamp<uint32_t>(desc.width, 8u, kMaxTexDim);
+        const uint32_t h = std::clamp<uint32_t>(desc.height, 8u, kMaxTexDim);
+
+        if (!has_cached_tex || cached_tex_desc != desc || cached_vram_gen != vram_gen) {
+            // Copy linear RGBA32 rows from virtual PS2 VRAM into GPU texture memory.
+            const uint32_t stride_px = std::max<uint32_t>(desc.stride_px, w);
+            for (uint32_t row = 0; row < h; ++row) {
+                const size_t src_off = static_cast<size_t>(desc.base_bytes) +
+                                       static_cast<size_t>(row) * stride_px * 4u;
+                const size_t dst_off = static_cast<size_t>(row) * w * 4u;
+                if (src_off + w * 4u <= vram.size() && dst_off + w * 4u <= kTexStagingBytes) {
+                    std::memcpy(tex_mem + dst_off, vram.data() + src_off, w * 4u);
+                }
+            }
+            sceGxmTextureInitLinear(
+                &active_gxm_tex,
+                tex_mem,
+                SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
+                w,
+                h,
+                0);
+            sceGxmTextureSetMinFilter(&active_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(&active_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetUAddrMode(&active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+            sceGxmTextureSetVAddrMode(&active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+
+            cached_tex_desc = desc;
+            cached_vram_gen = vram_gen;
+            has_cached_tex  = true;
+        }
+
+        sceGxmSetVertexProgram(context, tex_vp);
+        sceGxmSetFragmentProgram(context, tex_fp);
+        sceGxmSetFragmentTexture(context, 0, &active_gxm_tex);
+        if (tex_wvp) {
+            void *ubuf = nullptr;
+            sceGxmReserveVertexDefaultUniformBuffer(context, &ubuf);
+            sceGxmSetUniformDataF(ubuf, tex_wvp, 0, 16, kIdentityWvp);
+        }
+    }
 };
 
 GxmBackend::~GxmBackend() {
@@ -155,7 +234,6 @@ bool GxmBackend::init(uint32_t max_vertices) {
         return false;
     }
 
-    // Ring buffers + immediate context
     impl_->host_mem = ::operator new(SCE_GXM_MINIMUM_CONTEXT_HOST_MEM_SIZE);
     impl_->vdm_ring = gpu_alloc(SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
                                 SCE_GXM_DEFAULT_VDM_RING_BUFFER_SIZE,
@@ -167,7 +245,6 @@ bool GxmBackend::init(uint32_t max_vertices) {
                                      SCE_GXM_DEFAULT_FRAGMENT_RING_BUFFER_SIZE,
                                      SCE_GXM_MEMORY_ATTRIB_READ, &impl_->fragment_uid);
 
-    // Fragment USSE ring buffer
     const uint32_t usse_size = SCE_GXM_DEFAULT_FRAGMENT_USSE_RING_BUFFER_SIZE;
     impl_->fragment_usse_uid = sceKernelAllocMemBlock("vitags_fusse",
         SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, static_cast<int>(usse_size), nullptr);
@@ -193,13 +270,11 @@ bool GxmBackend::init(uint32_t max_vertices) {
     }
 
     SceGxmRenderTargetParams rt_params{};
-    rt_params.flags                = 0;
-    rt_params.width                = kVitaDisplayWidth;
-    rt_params.height               = kVitaDisplayHeight;
-    rt_params.scenesPerFrame       = 1;
-    rt_params.multisampleMode      = SCE_GXM_MULTISAMPLE_NONE;
-    rt_params.multisampleLocations = 0;
-    rt_params.driverMemBlock       = -1;
+    rt_params.width           = kVitaDisplayWidth;
+    rt_params.height          = kVitaDisplayHeight;
+    rt_params.scenesPerFrame  = 1;
+    rt_params.multisampleMode = SCE_GXM_MULTISAMPLE_NONE;
+    rt_params.driverMemBlock  = -1;
     if (sceGxmCreateRenderTarget(&rt_params, &impl_->render_target) < 0) {
         shutdown();
         return false;
@@ -246,47 +321,90 @@ bool GxmBackend::init(uint32_t max_vertices) {
     sceGxmMapFragmentUsseMemory(impl_->patcher_f_usse, pusse_size, &pf_off);
 
     SceGxmShaderPatcherParams pp{};
-    pp.hostAllocCallback         = patcher_host_alloc;
-    pp.hostFreeCallback          = patcher_host_free;
-    pp.bufferMem                 = impl_->patcher_buf;
-    pp.bufferMemSize             = pbuf_size;
-    pp.vertexUsseMem             = impl_->patcher_v_usse;
-    pp.vertexUsseMemSize         = pusse_size;
-    pp.vertexUsseOffset          = pv_off;
-    pp.fragmentUsseMem           = impl_->patcher_f_usse;
-    pp.fragmentUsseMemSize       = pusse_size;
-    pp.fragmentUsseOffset        = pf_off;
+    pp.hostAllocCallback   = patcher_host_alloc;
+    pp.hostFreeCallback    = patcher_host_free;
+    pp.bufferMem           = impl_->patcher_buf;
+    pp.bufferMemSize       = pbuf_size;
+    pp.vertexUsseMem       = impl_->patcher_v_usse;
+    pp.vertexUsseMemSize   = pusse_size;
+    pp.vertexUsseOffset    = pv_off;
+    pp.fragmentUsseMem     = impl_->patcher_f_usse;
+    pp.fragmentUsseMemSize = pusse_size;
+    pp.fragmentUsseOffset  = pf_off;
     sceGxmShaderPatcherCreate(&pp, &impl_->patcher);
 
-    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &color_v_gxp_start, &impl_->vertex_prog_id);
-    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &color_f_gxp_start, &impl_->fragment_prog_id);
+    // 1) Color shader pipeline
+    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &color_v_gxp_start, &impl_->color_v_id);
+    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &color_f_gxp_start, &impl_->color_f_id);
 
-    const SceGxmProgramParameter *p_pos = sceGxmProgramFindParameterByName(&color_v_gxp_start, "aPosition");
-    const SceGxmProgramParameter *p_col = sceGxmProgramFindParameterByName(&color_v_gxp_start, "aColor");
-    impl_->wvp_param                    = sceGxmProgramFindParameterByName(&color_v_gxp_start, "wvp");
+    const SceGxmProgramParameter *cp_pos = sceGxmProgramFindParameterByName(&color_v_gxp_start, "aPosition");
+    const SceGxmProgramParameter *cp_col = sceGxmProgramFindParameterByName(&color_v_gxp_start, "aColor");
+    impl_->color_wvp                     = sceGxmProgramFindParameterByName(&color_v_gxp_start, "wvp");
 
-    SceGxmVertexAttribute attrs[2]{};
-    attrs[0].streamIndex    = 0;
-    attrs[0].offset         = offsetof(VitaGsVertex, x);
-    attrs[0].format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
-    attrs[0].componentCount = 3;
-    attrs[0].regIndex       = sceGxmProgramParameterGetResourceIndex(p_pos);
+    SceGxmVertexAttribute c_attrs[2]{};
+    c_attrs[0].streamIndex    = 0;
+    c_attrs[0].offset         = offsetof(VitaGsVertex, x);
+    c_attrs[0].format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+    c_attrs[0].componentCount = 3;
+    c_attrs[0].regIndex       = sceGxmProgramParameterGetResourceIndex(cp_pos);
 
-    attrs[1].streamIndex    = 0;
-    attrs[1].offset         = offsetof(VitaGsVertex, rgba);
-    attrs[1].format         = SCE_GXM_ATTRIBUTE_FORMAT_U8N;
-    attrs[1].componentCount = 4;
-    attrs[1].regIndex       = sceGxmProgramParameterGetResourceIndex(p_col);
+    c_attrs[1].streamIndex    = 0;
+    c_attrs[1].offset         = offsetof(VitaGsVertex, rgba);
+    c_attrs[1].format         = SCE_GXM_ATTRIBUTE_FORMAT_U8N;
+    c_attrs[1].componentCount = 4;
+    c_attrs[1].regIndex       = sceGxmProgramParameterGetResourceIndex(cp_col);
 
     SceGxmVertexStream stream{};
     stream.stride      = sizeof(VitaGsVertex);
     stream.indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
 
     sceGxmShaderPatcherCreateVertexProgram(
-        impl_->patcher, impl_->vertex_prog_id, attrs, 2, &stream, 1, &impl_->vertex_program);
+        impl_->patcher, impl_->color_v_id, c_attrs, 2, &stream, 1, &impl_->color_vp);
     sceGxmShaderPatcherCreateFragmentProgram(
-        impl_->patcher, impl_->fragment_prog_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
-        SCE_GXM_MULTISAMPLE_NONE, nullptr, &color_v_gxp_start, &impl_->fragment_program);
+        impl_->patcher, impl_->color_f_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+        SCE_GXM_MULTISAMPLE_NONE, nullptr, &color_v_gxp_start, &impl_->color_fp);
+
+    // 2) Textured shader pipeline (with standard alpha blending for PS2 sprites/UI!)
+    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &texture_v_gxp_start, &impl_->tex_v_id);
+    sceGxmShaderPatcherRegisterProgram(impl_->patcher, &texture_f_gxp_start, &impl_->tex_f_id);
+
+    const SceGxmProgramParameter *tp_pos = sceGxmProgramFindParameterByName(&texture_v_gxp_start, "aPosition");
+    const SceGxmProgramParameter *tp_uv  = sceGxmProgramFindParameterByName(&texture_v_gxp_start, "aTexcoord");
+    impl_->tex_wvp                       = sceGxmProgramFindParameterByName(&texture_v_gxp_start, "wvp");
+
+    SceGxmVertexAttribute t_attrs[2]{};
+    t_attrs[0].streamIndex    = 0;
+    t_attrs[0].offset         = offsetof(VitaGsVertex, x);
+    t_attrs[0].format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+    t_attrs[0].componentCount = 3;
+    t_attrs[0].regIndex       = sceGxmProgramParameterGetResourceIndex(tp_pos);
+
+    t_attrs[1].streamIndex    = 0;
+    t_attrs[1].offset         = offsetof(VitaGsVertex, u);
+    t_attrs[1].format         = SCE_GXM_ATTRIBUTE_FORMAT_F32;
+    t_attrs[1].componentCount = 2;
+    t_attrs[1].regIndex       = sceGxmProgramParameterGetResourceIndex(tp_uv);
+
+    SceGxmBlendInfo blend{};
+    blend.colorMask = SCE_GXM_COLOR_MASK_ALL;
+    blend.colorFunc = SCE_GXM_BLEND_FUNC_ADD;
+    blend.alphaFunc = SCE_GXM_BLEND_FUNC_ADD;
+    blend.colorSrc  = SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
+    blend.colorDst  = SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend.alphaSrc  = SCE_GXM_BLEND_FACTOR_ONE;
+    blend.alphaDst  = SCE_GXM_BLEND_FACTOR_ZERO;
+
+    sceGxmShaderPatcherCreateVertexProgram(
+        impl_->patcher, impl_->tex_v_id, t_attrs, 2, &stream, 1, &impl_->tex_vp);
+    sceGxmShaderPatcherCreateFragmentProgram(
+        impl_->patcher, impl_->tex_f_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+        SCE_GXM_MULTISAMPLE_NONE, &blend, &texture_v_gxp_start, &impl_->tex_fp);
+
+    // GPU texture staging buffer (4 MiB CDRAM)
+    impl_->tex_mem = static_cast<uint8_t *>(gpu_alloc(
+        SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+        kTexStagingBytes,
+        SCE_GXM_MEMORY_ATTRIB_READ, &impl_->tex_uid));
 
     // GPU dynamic vertex + sequential 16-bit index pool
     impl_->vbuf = static_cast<VitaGsVertex *>(gpu_alloc(
@@ -309,25 +427,27 @@ void GxmBackend::begin_scene() {
         return;
     }
     impl_->vbuf_cursor = 0;
-    // Note: PowerVR SGX is a tile-based deferred renderer (TBDR), so CPU memset on
-    // CDRAM won't reliably clear Vita3K/GPU tiles — we clear via a GPU quad/PS2 SPRITE!
     sceGxmBeginScene(
         impl_->context, 0, impl_->render_target, nullptr, nullptr,
         impl_->syncs[impl_->back_idx], &impl_->surfaces[impl_->back_idx], nullptr);
-    sceGxmSetVertexProgram(impl_->context, impl_->vertex_program);
-    sceGxmSetFragmentProgram(impl_->context, impl_->fragment_program);
+    impl_->bind_color_pipeline();
+}
 
-    // GifParser already outputs clip-space NDC (-1..+1), so WVP is a clean 4x4 identity matrix!
-    if (impl_->wvp_param) {
-        static constexpr float kIdentity[16] = {
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f,
-        };
-        void *uniform_buf = nullptr;
-        sceGxmReserveVertexDefaultUniformBuffer(impl_->context, &uniform_buf);
-        sceGxmSetUniformDataF(uniform_buf, impl_->wvp_param, 0, 16, kIdentity);
+void GxmBackend::draw_batches(const GifParser &parser) {
+    if (!impl_) {
+        return;
+    }
+    const auto &verts = parser.vertices();
+    for (const auto &batch : parser.batches()) {
+        if (batch.vertex_count < 3u || batch.first_vertex + batch.vertex_count > verts.size()) {
+            continue;
+        }
+        if (batch.textured) {
+            impl_->bind_texture_pipeline(batch.tex, batch.vram_generation, parser.vram());
+        } else {
+            impl_->bind_color_pipeline();
+        }
+        draw_triangles(verts.data() + batch.first_vertex, batch.vertex_count);
     }
 }
 
@@ -370,6 +490,7 @@ void GxmBackend::shutdown() {
         sceGxmFinish(impl_->context);
         sceGxmDisplayQueueFinish();
     }
+    gpu_free(impl_->tex_uid);
     gpu_free(impl_->vbuf_uid);
     gpu_free(impl_->ibuf_uid);
     for (uint32_t i = 0; i < kDisplayBufferCount; ++i) {
@@ -397,13 +518,13 @@ void GxmBackend::shutdown() {
 
 #else
 
-// Host PC stub so `vitags_core` builds cleanly on Windows/Linux/macOS for unit tests.
 namespace vitags {
 struct GxmBackend::Impl {};
 GxmBackend::~GxmBackend() = default;
 bool GxmBackend::init(uint32_t) { return false; }
 void GxmBackend::shutdown() {}
 void GxmBackend::begin_scene() {}
+void GxmBackend::draw_batches(const GifParser &) {}
 void GxmBackend::draw_triangles(const VitaGsVertex *, size_t) {}
 void GxmBackend::end_scene_and_present() {}
 } // namespace vitags

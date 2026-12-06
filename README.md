@@ -8,10 +8,10 @@ Paired with [RecompTrace](https://github.com/Shrxmy/recomp-trace) and [`ran-j/PS
 
 ## Architecture
 
-- **`include/vitags/gif_parser.hpp` + `src/gif_parser.cpp`**: Zero-allocation PS2 `GIFTag` (PACKED, REGLIST, `A+D`, `PRIM`, `RGBAQ`, `XYZ2`, `SPRITE`, `TRIANGLE`, `TRIANGLE_STRIP`, `TRIANGLE_FAN`) parser emitting tight 28-byte `sceGxm` vertices.
+- **`include/vitags/gif_parser.hpp` + `src/gif_parser.cpp`**: Zero-allocation PS2 `GIFTag` (`PACKED`, `REGLIST`, `IMAGE`, `A+D`) parser with a 4 MiB virtual PS2 GS VRAM buffer (`BITBLTBUF`, `TRXPOS`, `TRXREG`, `TRXDIR`, `TEX0_1`), UV/ST normalization, and state-sorted draw batching (`VitaGsDrawBatch`).
 - **`include/vitags/vu_neon.hpp`**: 4-wide float PS2 VU0/VU1 SIMD math (`Vf128`, `VuMat4`) accelerated with native ARMv7 NEON intrinsics (`<arm_neon.h>`) on PS Vita.
-- **`src/gxm_backend.cpp` + `shaders/gs_v.cg`, `gs_f.cg`**: Direct PowerVR SGX543MP4+ `sceGxm` hardware renderer (no `raylib`, no `SDL2`, no `gl4es`, no `PVR_PSP2`).
-- **`src/vita_demo_main.cpp`**: Standalone `VitaGS.vpk` (`VTGS00001`) rendering live PS2 GIF packets animated with NEON VU math at 60fps on Vita3K and real PS Vita hardware.
+- **`src/gxm_backend.cpp` + `shaders/compiled/`**: Direct PowerVR SGX543MP4+ `sceGxm` hardware renderer supporting both untextured and hardware-textured (`SceGxmTexture` + alpha blending + VRAM generation caching) PS2 GS draws — zero `raylib`, zero `SDL2`, zero `gl4es`, zero `PVR_PSP2`.
+- **`src/vita_demo_main.cpp`**: Standalone **120 KiB** `VitaGS.vpk` (`VTGS00001`) rendering both a `GIFMode::Image`-uploaded textured PS2 `SPRITE` and a NEON-rotated RGB `TRIANGLE` at 60 FPS on Vita3K and real PS Vita hardware.
 
 ## Building
 
