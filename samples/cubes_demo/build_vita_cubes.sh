@@ -5,8 +5,8 @@ export VITASDK=/home/solyvie/workspace/personal-projects/vitaWorkspace/vitasdk
 export PATH="$VITASDK/bin:$PATH"
 
 SRC_DIR="/mnt/d/Programming/Personal/vitaGS/samples/cubes_demo"
-# Build on fast Linux ext4 filesystem in WSL2, then copy the finished .vpk back to Windows!
-BUILD_DIR="/tmp/vitags_cubes_build"
+# Build on persistent Linux ext4 cache in WSL2 so incremental rebuilds stay ~3 seconds!
+BUILD_DIR="$HOME/.cache/vitags_cubes_build"
 OUT_VPK="/mnt/d/Programming/Personal/vitaGS/build_vita/CubesDemo_VitaGS.vpk"
 
 cmake -S "$SRC_DIR" -B "$BUILD_DIR" \

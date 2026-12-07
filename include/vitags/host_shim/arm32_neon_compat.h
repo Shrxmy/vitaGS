@@ -13,16 +13,23 @@
 #if defined(__ARM_NEON) && !defined(__aarch64__)
 #include <arm_neon.h>
 
+#if !defined(__ARM_FEATURE_FMA)
 static inline float32x4_t vfmaq_n_f32(float32x4_t a, float32x4_t b, float32_t c) {
     return vmlaq_n_f32(a, b, c);
 }
+#endif
 
 static inline int32x4_t vcvtaq_s32_f32(float32x4_t v) {
-    const float32x4_t half = vdupq_n_f32(0.5f);
-    const float32x4_t zero = vdupq_n_f32(0.0f);
-    const uint32x4_t neg = vcltq_f32(v, zero);
-    const float32x4_t bias = vbslq_f32(neg, vdupq_n_f32(-0.5f), half);
-    return vcvtq_s32_f32(vaddq_f32(v, bias));
+    // Exact ties-away-from-zero rounding without the `0.49999997f + 0.5f == 1.0f`
+    // or `|v| >= 2^23` float-addition edge cases.
+    const int32x4_t trunc_i = vcvtq_s32_f32(v);
+    const float32x4_t trunc_f = vcvtq_f32_s32(trunc_i);
+    const float32x4_t frac = vsubq_f32(v, trunc_f);
+    const float32x4_t abs_v = vabsq_f32(v);
+    const uint32x4_t in_range = vcltq_f32(abs_v, vdupq_n_f32(8388608.0f));
+    const uint32x4_t round_up = vandq_u32(in_range, vcgeq_f32(vabsq_f32(frac), vdupq_n_f32(0.5f)));
+    const int32x4_t step = vbslq_s32(vcltq_f32(v, vdupq_n_f32(0.0f)), vdupq_n_s32(-1), vdupq_n_s32(1));
+    return vaddq_s32(trunc_i, vbslq_s32(round_up, step, vdupq_n_s32(0)));
 }
 #endif
 

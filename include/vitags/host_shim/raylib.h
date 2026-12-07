@@ -163,10 +163,17 @@ inline bool &quit_requested() {
 }
 
 #if defined(__vita__)
-inline SceCtrlData poll_pad() {
-    SceCtrlData pad{};
-    sceCtrlPeekBufferPositive(0, &pad, 1);
+inline SceCtrlData &cached_pad() {
+    static SceCtrlData pad{};
     return pad;
+}
+
+inline void refresh_pad() {
+    sceCtrlPeekBufferPositive(0, &cached_pad(), 1);
+}
+
+inline SceCtrlData poll_pad() {
+    return cached_pad();
 }
 #endif
 
@@ -214,6 +221,9 @@ inline int GetScreenWidth() { return static_cast<int>(vitags::kVitaDisplayWidth)
 inline int GetScreenHeight() { return static_cast<int>(vitags::kVitaDisplayHeight); }
 
 inline void BeginDrawing() {
+#if defined(__vita__)
+    vitags_host_shim::refresh_pad();
+#endif
     if (vitags_host_shim::initialized()) {
         vitags_host_shim::gxm().begin_scene();
     }

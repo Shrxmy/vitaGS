@@ -82,9 +82,10 @@ target_compile_definitions(ps2_runtime_vitags PUBLIC
     USE_SSE2NEON=1
     PS2X_HAS_FFMPEG=0
     PS2X_ENABLE_IOP_RPC_TRACE=0
+    PS2_RUNTIME_LOGS=1
 )
 target_compile_options(ps2_runtime_vitags PUBLIC
-    -O2 -mfpu=neon -mfloat-abi=hard -Wno-psabi
+    -O2 -mfpu=neon -mfloat-abi=hard -pthread -Wno-psabi
     -Wno-unused-parameter -Wno-unused-variable -Wno-sign-compare -Wno-missing-field-initializers
 )
 target_compile_options(ps2_runtime_vitags PRIVATE
@@ -96,17 +97,17 @@ target_link_libraries(ps2_runtime_vitags PUBLIC ps2_iop vitags_core)
 file(GLOB CUBES_RECOMP_SRCS CONFIGURE_DEPENDS "${CUBES_RECOMP_DIR}/*.cpp")
 
 add_executable(CubesDemo_VitaGS
-    "${PS2RT_DIR}/src/main.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/vita_runtime_init.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/main_vita.cpp"
     ${CUBES_RECOMP_SRCS}
 )
 set_target_properties(CubesDemo_VitaGS PROPERTIES
     UNITY_BUILD ON
     UNITY_BUILD_BATCH_SIZE 32
 )
-target_compile_definitions(CubesDemo_VitaGS PRIVATE
-    PS2X_DEFAULT_BOOT_ELF="app0:/cubes_demo.elf"
-)
+# VitaSDK's libstdc++ uses weak references for ALL pthread_* symbols (including
+# `pthread_cancel` in `__gthread_active_p()` and `pthread_cond_broadcast` in
+# `__cxa_guard_release`). Whole-archiving `libpthread.a` (~20 KiB) guarantees
+# every weak pthread ref resolves instead of throwing `__concurrence_*_error`!
 target_link_libraries(CubesDemo_VitaGS PRIVATE
     ps2_runtime_vitags
     ${VITAGS_SHADER_OBJS}
@@ -118,7 +119,9 @@ target_link_libraries(CubesDemo_VitaGS PRIVATE
     SceIofilemgr_stub
     SceProcessmgr_stub
     SceRtc_stub
+    -Wl,--whole-archive
     pthread
+    -Wl,--no-whole-archive
     m
 )
 
