@@ -13,6 +13,13 @@ target_include_directories(vitags_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
 
+set(RECOMP_MULTI_SRCS
+    samples/ps2_guest/recomp_multi/out_cpp/entry_0x1000c0.cpp
+    samples/ps2_guest/recomp_multi/out_cpp/sub_00100000_0x100000.cpp
+    samples/ps2_guest/recomp_multi/out_cpp/sub_00100028_0x100028.cpp
+    samples/ps2_guest/recomp_multi/out_cpp/register_functions.cpp
+)
+
 if(VITA)
     include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
@@ -20,7 +27,7 @@ if(VITA)
 
     add_executable(VitaGS
         src/vita_demo_main.cpp
-        samples/ps2_guest/recomp_out/out_cpp/entry_0x100000.cpp
+        ${RECOMP_MULTI_SRCS}
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/color_v_gxp.o"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/color_f_gxp.o"
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/compiled/texture_v_gxp.o"
@@ -28,7 +35,7 @@ if(VITA)
     )
     target_include_directories(VitaGS PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/samples/ps2_guest/vita_shim"
-        "${CMAKE_CURRENT_SOURCE_DIR}/samples/ps2_guest/recomp_out/out_cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/samples/ps2_guest/recomp_multi/out_cpp"
     )
     target_compile_options(VitaGS PRIVATE -O3 -mfpu=neon -Wall -Wextra -Werror)
     target_link_libraries(VitaGS PRIVATE
@@ -55,18 +62,18 @@ else()
     enable_testing()
     add_executable(vitags_host_tests
         tests/test_vitags.cpp
-        samples/ps2_guest/recomp_out/out_cpp/entry_0x100000.cpp
+        ${RECOMP_MULTI_SRCS}
     )
     target_include_directories(vitags_host_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/samples/ps2_guest/vita_shim"
-        "${CMAKE_CURRENT_SOURCE_DIR}/samples/ps2_guest/recomp_out/out_cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/samples/ps2_guest/recomp_multi/out_cpp"
     )
     target_link_libraries(vitags_host_tests PRIVATE vitags_core)
     if(MSVC)
         target_compile_options(vitags_host_tests PRIVATE /W4 /WX)
         # Auto-generated PS2Recomp epilogue emits `ctx->pc = ...` after `return;`.
         set_source_files_properties(
-            samples/ps2_guest/recomp_out/out_cpp/entry_0x100000.cpp
+            ${RECOMP_MULTI_SRCS}
             PROPERTIES COMPILE_OPTIONS "/wd4702"
         )
     else()

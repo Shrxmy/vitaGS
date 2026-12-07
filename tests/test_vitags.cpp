@@ -193,29 +193,23 @@ void test_recompiled_ps2_elf_kicks_gif_dma() {
     PS2Runtime runtime(parser, rdram.data(), static_cast<uint32_t>(rdram.size()));
     R5900Context ctx{};
 
-    // Put a 2-vertex PS2 SPRITE packet in guest EE RDRAM at 0x00110000
-    std::vector<uint64_t> pkt;
-    const uint64_t tag_lo = 2ull | (1ull << 15u) | (1ull << 46u) | (6ull << 47u) | (2ull << 60u);
-    push_qw(pkt, tag_lo, 0x51ull);
-    push_qw(pkt, 0x000000FF000000FFull, 0x0000008000000000ull);
-    push_qw(pkt, 0x0000800000008000ull, 0ull);
-    push_qw(pkt, 0x000000FF000000FFull, 0x0000008000000000ull);
-    push_qw(pkt, 0x00009C000000A800ull, 0ull);
-
-    constexpr uint32_t kPktAddr = 0x00110000u;
-    std::memcpy(rdram.data() + kPktAddr, pkt.data(), pkt.size() * sizeof(uint64_t));
-
-    ctx.r[4].lo = kPktAddr;                          // $a0 = packet addr
-    ctx.r[5].lo = static_cast<uint64_t>(pkt.size() / 2u); // $a1 = 5 qwords
-    ctx.r[31].lo = 0x00100024u;                      // $ra
+    // Execute the REAL multi-function `ran-j/PS2Recomp`-generated PS2 ELF:
+    // entry_0x1000c0 -> JAL sub_00100028 (builds 5-qword PS2 SPRITE in EE RDRAM)
+    //                -> JAL sub_00100000 (kicks GIF DMA Ch2 -> VitaGS!)
+    ctx.r[29].lo = 0x001F0000u; // $sp
+    ctx.r[4].lo  = 0x00120000u; // $a0 = dst pkt addr
+    ctx.r[5].lo  = 100u;        // $a1 = x
+    ctx.r[6].lo  = 120u;        // $a2 = y
+    ctx.r[31].lo = 0x001000FCu; // $ra
+    ctx.pc       = 0x001000C0u;
 
     parser.begin_frame();
-    // Execute the REAL `ran-j/PS2Recomp`-generated C++ function!
-    entry_0x100000(rdram.data(), &ctx, &runtime);
+    entry_0x1000c0(rdram.data(), &ctx, &runtime);
 
-    VGS_CHECK(ctx.r[2].lo == 5u); // $v0 returned QWC=5!
+    VGS_CHECK(ctx.r[2].lo == 5u);        // $v0 returned QWC=5 from kick_gif_dma!
+    VGS_CHECK(ctx.r[29].lo == 0x001F0000u); // $sp cleanly balanced!
     VGS_CHECK(parser.vertices().size() == 6u);
-    std::cout << "[PASS] Real ran-j/PS2Recomp entry_0x100000() kicked GIF DMA -> 6 VitaGS vertices\n";
+    std::cout << "[PASS] Multi-function ran-j/PS2Recomp ELF (2 JALs + $sp stack) built & kicked GIF DMA -> 6 VitaGS vertices\n";
 }
 
 } // namespace

@@ -173,19 +173,30 @@ int main() {
 
         parser.begin_frame();
 
-        // Copy the 128-bit GIF DMA packet into guest PS2 EE RDRAM at 0x00110000 and
-        // execute the REAL `ran-j/PS2Recomp`-generated `entry_0x100000` MIPS->C++ function!
-        // That recompiled PS2 function kicks GIF DMA Channel 2 (D2_MADR/D2_QWC/D2_CHCR)
-        // straight into VitaGS -> PowerVR SGX `sceGxm` hardware!
+        // Copy the main scene GIF packet into guest RDRAM and kick via recompiled `sub_00100000_0x100000`!
         constexpr uint32_t kGuestPacketAddr = 0x00110000u;
         const size_t packet_bytes = gif_buf.size() * sizeof(uint64_t);
         const uint32_t packet_qwc = static_cast<uint32_t>(packet_bytes / 16u);
         std::memcpy(rdram.data() + kGuestPacketAddr, gif_buf.data(), packet_bytes);
 
-        cpu_ctx.r[4].lo = kGuestPacketAddr; // $a0 = DMA packet address
-        cpu_ctx.r[5].lo = packet_qwc;       // $a1 = quadword count
-        cpu_ctx.r[31].lo = 0x00100024u;     // $ra = return address
-        entry_0x100000(rdram.data(), &cpu_ctx, &ps2_runtime);
+        cpu_ctx.r[29].lo = 0x001F0000u;     // $sp = PS2 guest stack top
+        cpu_ctx.r[4].lo  = kGuestPacketAddr;
+        cpu_ctx.r[5].lo  = packet_qwc;
+        cpu_ctx.r[31].lo = 0x00100024u;
+        sub_00100000_0x100000(rdram.data(), &cpu_ctx, &ps2_runtime);
+
+        // Now execute the REAL multi-function recompiled PS2 program `entry_0x1000c0`:
+        // it saves $ra/$s0 on the guest stack, builds a 5-qword golden 48x48 PS2 SPRITE
+        // packet in EE RDRAM via JAL -> sub_00100028, and kicks GIF DMA via JAL -> sub_00100000!
+        const uint32_t box_x = static_cast<uint32_t>(296.0f + std::sin(angle * 2.0f) * 220.0f);
+        const uint32_t box_y = static_cast<uint32_t>(360.0f + std::cos(angle * 3.0f) * 24.0f);
+        cpu_ctx.r[29].lo = 0x001F0000u;     // $sp
+        cpu_ctx.r[4].lo  = 0x00120000u;     // $a0 = guest RDRAM scratch buffer for MIPS-built GIF packet
+        cpu_ctx.r[5].lo  = box_x;           // $a1 = X px
+        cpu_ctx.r[6].lo  = box_y;           // $a2 = Y px
+        cpu_ctx.r[31].lo = 0x001000FCu;     // $ra
+        cpu_ctx.pc       = 0x001000C0u;
+        entry_0x1000c0(rdram.data(), &cpu_ctx, &ps2_runtime);
 
         gxm.begin_scene();
         gxm.draw_batches(parser);
