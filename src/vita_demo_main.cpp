@@ -16,8 +16,11 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
+#include "ps2_recompiled_functions.h"
+#include "ps2_runtime.h"
 #include "vitags/gif_parser.hpp"
 #include "vitags/gxm_backend.hpp"
 #include "vitags/vu_neon.hpp"
@@ -100,6 +103,11 @@ int main() {
     parser.context().fb_width  = 640.0f;
     parser.context().fb_height = 448.0f;
 
+    // Guest PS2 EE RDRAM window (2 MiB is plenty for our recompiled GIF DMA demo!)
+    std::vector<uint8_t> rdram(2u * 1024u * 1024u, 0u);
+    PS2Runtime ps2_runtime(parser, rdram.data(), static_cast<uint32_t>(rdram.size()));
+    R5900Context cpu_ctx{};
+
     // Upload our 64x64 RGBA32 PS2 texture once into GS VRAM via GIFMode::Image!
     upload_demo_texture(parser);
 
@@ -164,7 +172,20 @@ int main() {
         push_qw(gif_buf, make_xyz2_packed(p2.x, p2.y), 0ull);
 
         parser.begin_frame();
-        parser.submit_packet(gif_buf.data(), gif_buf.size() * sizeof(uint64_t));
+
+        // Copy the 128-bit GIF DMA packet into guest PS2 EE RDRAM at 0x00110000 and
+        // execute the REAL `ran-j/PS2Recomp`-generated `entry_0x100000` MIPS->C++ function!
+        // That recompiled PS2 function kicks GIF DMA Channel 2 (D2_MADR/D2_QWC/D2_CHCR)
+        // straight into VitaGS -> PowerVR SGX `sceGxm` hardware!
+        constexpr uint32_t kGuestPacketAddr = 0x00110000u;
+        const size_t packet_bytes = gif_buf.size() * sizeof(uint64_t);
+        const uint32_t packet_qwc = static_cast<uint32_t>(packet_bytes / 16u);
+        std::memcpy(rdram.data() + kGuestPacketAddr, gif_buf.data(), packet_bytes);
+
+        cpu_ctx.r[4].lo = kGuestPacketAddr; // $a0 = DMA packet address
+        cpu_ctx.r[5].lo = packet_qwc;       // $a1 = quadword count
+        cpu_ctx.r[31].lo = 0x00100024u;     // $ra = return address
+        entry_0x100000(rdram.data(), &cpu_ctx, &ps2_runtime);
 
         gxm.begin_scene();
         gxm.draw_batches(parser);

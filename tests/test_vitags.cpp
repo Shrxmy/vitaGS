@@ -5,9 +5,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <vector>
 
+#include "ps2_recompiled_functions.h"
+#include "ps2_runtime.h"
 #include "vitags/gif_parser.hpp"
 #include "vitags/texture_decode.hpp"
 #include "vitags/vu_neon.hpp"
@@ -181,6 +184,40 @@ void test_psmt8_psmt4_and_ct16_clut_decode() {
     std::cout << "[PASS] PS2 PSMT8 (CSM1 swizzle) + PSMT4 (CSA nibbles) CLUT decoding\n";
 }
 
+void test_recompiled_ps2_elf_kicks_gif_dma() {
+    vitags::GifParser parser;
+    parser.context().fb_width  = 640.0f;
+    parser.context().fb_height = 448.0f;
+
+    std::vector<uint8_t> rdram(2u * 1024u * 1024u, 0u);
+    PS2Runtime runtime(parser, rdram.data(), static_cast<uint32_t>(rdram.size()));
+    R5900Context ctx{};
+
+    // Put a 2-vertex PS2 SPRITE packet in guest EE RDRAM at 0x00110000
+    std::vector<uint64_t> pkt;
+    const uint64_t tag_lo = 2ull | (1ull << 15u) | (1ull << 46u) | (6ull << 47u) | (2ull << 60u);
+    push_qw(pkt, tag_lo, 0x51ull);
+    push_qw(pkt, 0x000000FF000000FFull, 0x0000008000000000ull);
+    push_qw(pkt, 0x0000800000008000ull, 0ull);
+    push_qw(pkt, 0x000000FF000000FFull, 0x0000008000000000ull);
+    push_qw(pkt, 0x00009C000000A800ull, 0ull);
+
+    constexpr uint32_t kPktAddr = 0x00110000u;
+    std::memcpy(rdram.data() + kPktAddr, pkt.data(), pkt.size() * sizeof(uint64_t));
+
+    ctx.r[4].lo = kPktAddr;                          // $a0 = packet addr
+    ctx.r[5].lo = static_cast<uint64_t>(pkt.size() / 2u); // $a1 = 5 qwords
+    ctx.r[31].lo = 0x00100024u;                      // $ra
+
+    parser.begin_frame();
+    // Execute the REAL `ran-j/PS2Recomp`-generated C++ function!
+    entry_0x100000(rdram.data(), &ctx, &runtime);
+
+    VGS_CHECK(ctx.r[2].lo == 5u); // $v0 returned QWC=5!
+    VGS_CHECK(parser.vertices().size() == 6u);
+    std::cout << "[PASS] Real ran-j/PS2Recomp entry_0x100000() kicked GIF DMA -> 6 VitaGS vertices\n";
+}
+
 } // namespace
 
 int main() {
@@ -188,6 +225,7 @@ int main() {
     test_vu_mat4_transform();
     test_vram_image_upload_and_textured_batch();
     test_psmt8_psmt4_and_ct16_clut_decode();
+    test_recompiled_ps2_elf_kicks_gif_dma();
     std::cout << "ALL VITAGS HOST TESTS PASSED!\n";
     return 0;
 }
