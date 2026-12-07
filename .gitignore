@@ -1,6 +1,9 @@
 build/
 build_host/
 build_vita/
+third_party/
+samples/cubes_demo/recomp_out/
+samples/cubes_demo/cubes_demo.elf
 PROGRESS.md
 .vscode/
 *.vpk

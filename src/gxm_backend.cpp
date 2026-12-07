@@ -462,6 +462,97 @@ void GxmBackend::draw_triangles(const VitaGsVertex *vertices, size_t count) {
     impl_->vbuf_cursor += aligned_n;
 }
 
+void GxmBackend::clear_screen(uint32_t abgr) {
+    if (!impl_) {
+        return;
+    }
+    // PowerVR SGX is a tiled renderer, so a quick fullscreen opaque quad is the
+    // cleanest and fastest way to wipe the tile color buffer.
+    impl_->bind_color_pipeline();
+    const VitaGsVertex quad[6] = {
+        {-1.0f,  1.0f, 0.5f, 0.0f, 0.0f, abgr},
+        { 1.0f,  1.0f, 0.5f, 0.0f, 0.0f, abgr},
+        {-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, abgr},
+        { 1.0f,  1.0f, 0.5f, 0.0f, 0.0f, abgr},
+        { 1.0f, -1.0f, 0.5f, 0.0f, 0.0f, abgr},
+        {-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, abgr},
+    };
+    draw_triangles(quad, 6u);
+}
+
+void GxmBackend::draw_rgba_quad(const uint32_t *rgba,
+                                uint32_t tex_w,
+                                uint32_t tex_h,
+                                float src_w,
+                                float src_h,
+                                float dst_x,
+                                float dst_y,
+                                float dst_w,
+                                float dst_h) {
+    if (!impl_ || !rgba || !impl_->tex_mem || tex_w == 0u || tex_h == 0u) {
+        return;
+    }
+    const uint32_t w = std::min<uint32_t>(tex_w, kMaxTexDim);
+    const uint32_t h = std::min<uint32_t>(tex_h, kMaxTexDim);
+    // PowerVR linear textures want an 8-pixel aligned stride (640 is already a multiple of 64,
+    // so this is a single memcpy fast path for standard PS2 framebuffers).
+    const uint32_t stride_px = (w + 7u) & ~7u;
+    if (stride_px * h * 4u > kTexStagingBytes) {
+        return;
+    }
+
+    if (stride_px == tex_w) {
+        std::memcpy(impl_->tex_mem, rgba, static_cast<size_t>(stride_px) * h * 4u);
+    } else {
+        for (uint32_t y = 0; y < h; ++y) {
+            std::memcpy(impl_->tex_mem + static_cast<size_t>(y) * stride_px * 4u,
+                        rgba + static_cast<size_t>(y) * tex_w,
+                        static_cast<size_t>(w) * 4u);
+        }
+    }
+
+    // X8U8U8U8_1BGR tells PowerVR's sampler to force alpha = 1.0 in hardware, so
+    // PS2 framebuffers with 0x80 or 0x00 alpha never show up dim or invisible haha.
+    sceGxmTextureInitLinear(
+        &impl_->active_gxm_tex,
+        impl_->tex_mem,
+        SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR,
+        w,
+        h,
+        0);
+    sceGxmTextureSetMagFilter(&impl_->active_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetMinFilter(&impl_->active_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
+    sceGxmTextureSetUAddrMode(&impl_->active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    sceGxmTextureSetVAddrMode(&impl_->active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+    impl_->has_cached_tex = false;
+
+    sceGxmSetVertexProgram(impl_->context, impl_->tex_vp);
+    sceGxmSetFragmentProgram(impl_->context, impl_->tex_fp);
+    void *uniform_buf = nullptr;
+    if (impl_->tex_wvp &&
+        sceGxmReserveVertexDefaultUniformBuffer(impl_->context, &uniform_buf) == 0) {
+        sceGxmSetUniformDataF(uniform_buf, impl_->tex_wvp, 0, 16, kIdentityWvp);
+    }
+    sceGxmSetFragmentTexture(impl_->context, 0, &impl_->active_gxm_tex);
+
+    const float x0 = (dst_x / static_cast<float>(kVitaDisplayWidth)) * 2.0f - 1.0f;
+    const float x1 = ((dst_x + dst_w) / static_cast<float>(kVitaDisplayWidth)) * 2.0f - 1.0f;
+    const float y0 = 1.0f - (dst_y / static_cast<float>(kVitaDisplayHeight)) * 2.0f;
+    const float y1 = 1.0f - ((dst_y + dst_h) / static_cast<float>(kVitaDisplayHeight)) * 2.0f;
+    const float u1 = std::min(1.0f, src_w / static_cast<float>(w));
+    const float v1 = std::min(1.0f, src_h / static_cast<float>(h));
+
+    const VitaGsVertex quad[6] = {
+        {x0, y0, 0.5f, 0.0f, 0.0f, 0xFFFFFFFFu},
+        {x1, y0, 0.5f, u1,   0.0f, 0xFFFFFFFFu},
+        {x0, y1, 0.5f, 0.0f, v1,   0xFFFFFFFFu},
+        {x1, y0, 0.5f, u1,   0.0f, 0xFFFFFFFFu},
+        {x1, y1, 0.5f, u1,   v1,   0xFFFFFFFFu},
+        {x0, y1, 0.5f, 0.0f, v1,   0xFFFFFFFFu},
+    };
+    draw_triangles(quad, 6u);
+}
+
 void GxmBackend::end_scene_and_present() {
     if (!impl_) {
         return;
@@ -519,6 +610,8 @@ void GxmBackend::shutdown() {}
 void GxmBackend::begin_scene() {}
 void GxmBackend::draw_batches(const GifParser &) {}
 void GxmBackend::draw_triangles(const VitaGsVertex *, size_t) {}
+void GxmBackend::clear_screen(uint32_t) {}
+void GxmBackend::draw_rgba_quad(const uint32_t *, uint32_t, uint32_t, float, float, float, float, float, float) {}
 void GxmBackend::end_scene_and_present() {}
 } // namespace vitags
 

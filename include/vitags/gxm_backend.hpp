@@ -47,6 +47,23 @@ public:
     /// Direct untextured triangle draw helper.
     void draw_triangles(const VitaGsVertex *vertices, size_t count);
 
+    /// Fills the entire Vita display (960x544) with a solid ABGR8888 color via GPU quad
+    /// (needed because PowerVR SGX TBDR tiles aren't cleared by CPU memset).
+    void clear_screen(uint32_t abgr);
+
+    /// Uploads a linear RGBA8888 framebuffer (`tex_w` x `tex_h`) into the GPU texture
+    /// staging pool and draws the sub-rect `[0, 0, src_w, src_h]` into screen pixels
+    /// `[dst_x, dst_y, dst_w, dst_h]` using hardware `SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR`.
+    void draw_rgba_quad(const uint32_t *rgba,
+                        uint32_t tex_w,
+                        uint32_t tex_h,
+                        float src_w,
+                        float src_h,
+                        float dst_x,
+                        float dst_y,
+                        float dst_w,
+                        float dst_h);
+
     /// Ends the scene, queues the display flip, and waits for VSync.
     void end_scene_and_present();
 
