@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include "vitags/mini_ps2_runtime.hpp"
+#include "vitags/ps2_ee_kernel.hpp"
 
 struct R5900Context {
     vitags::MiniR5900Reg r[32]{};
@@ -30,6 +31,10 @@ public:
 
     PS2Runtime(vitags::GifParser &gif, uint8_t *rdram, uint32_t rdram_size)
         : mini_(gif, rdram, rdram_size), rdram_size_(rdram_size) {}
+
+    vitags::EeKernelState &kernel() noexcept { return kernel_; }
+    const vitags::EeKernelState &kernel() const noexcept { return kernel_; }
+    vitags::MiniPs2Runtime &mini() noexcept { return mini_; }
 
     void Store32(uint8_t *rdram, R5900Context * /*ctx*/, uint32_t addr, uint32_t val) {
         if ((addr & 0x1F000000u) == 0x10000000u) {
@@ -62,6 +67,7 @@ public:
 
 private:
     vitags::MiniPs2Runtime mini_;
+    vitags::EeKernelState kernel_{};
     uint32_t rdram_size_ = 0;
 };
 

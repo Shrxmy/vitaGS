@@ -11,6 +11,7 @@
 
 #include "ps2_recompiled_functions.h"
 #include "ps2_runtime.h"
+#include "ps2_syscalls.h"
 #include "vitags/gif_parser.hpp"
 #include "vitags/texture_decode.hpp"
 #include "vitags/vu_neon.hpp"
@@ -212,6 +213,52 @@ void test_recompiled_ps2_elf_kicks_gif_dma() {
     std::cout << "[PASS] Multi-function ran-j/PS2Recomp ELF (2 JALs + $sp stack) built & kicked GIF DMA -> 6 VitaGS vertices\n";
 }
 
+void test_source_chain_dma_and_ee_syscalls() {
+    vitags::GifParser parser;
+    parser.context().fb_width  = 640.0f;
+    parser.context().fb_height = 448.0f;
+
+    std::vector<uint8_t> rdram(2u * 1024u * 1024u, 0u);
+    PS2Runtime runtime(parser, rdram.data(), static_cast<uint32_t>(rdram.size()));
+    R5900Context ctx{};
+
+    // 1) Test EE BIOS syscalls (SetGsCrt + FlushCache + SifSetDma)
+    ctx.r[4].lo = 1u; // interlaced
+    ctx.r[5].lo = 2u; // NTSC
+    ps2_syscalls::SetGsCrt(rdram.data(), &ctx, &runtime);
+    ps2_syscalls::FlushCache(rdram.data(), &ctx, &runtime);
+    ps2_syscalls::SifSetDma(rdram.data(), &ctx, &runtime);
+    VGS_CHECK(runtime.kernel().set_gs_crt_calls == 1u);
+    VGS_CHECK(runtime.kernel().flush_cache_calls == 1u);
+    VGS_CHECK(ctx.r[2].lo == 1u); // SifSetDma transfer ID
+
+    // 2) Build a real PS2 Source Chain DMA list at 0x00130000:
+    //    Tag 0 (REF, ID=3, QWC=5, ADDR=0x00140000) -> references a 5-qword PS2 SPRITE packet
+    //    Tag 1 (END, ID=7, QWC=0)                 -> terminates the chain!
+    std::vector<uint64_t> sprite_pkt;
+    const uint64_t gif_tag = 2ull | (1ull << 15u) | (1ull << 46u) | (6ull << 47u) | (2ull << 60u);
+    push_qw(sprite_pkt, gif_tag, 0x51ull);
+    push_qw(sprite_pkt, 0x000000FF000000FFull, 0x0000008000000000ull);
+    push_qw(sprite_pkt, 0x0000800000008000ull, 0ull);
+    push_qw(sprite_pkt, 0x000000FF000000FFull, 0x0000008000000000ull);
+    push_qw(sprite_pkt, 0x0000840000008400ull, 0ull);
+    std::memcpy(rdram.data() + 0x00140000u, sprite_pkt.data(), sprite_pkt.size() * sizeof(uint64_t));
+
+    std::vector<uint64_t> chain;
+    // DMATag 0: QWC=5, ID=3 (REF), ADDR=0x00140000
+    push_qw(chain, 5ull | (3ull << 28u) | (0x00140000ull << 32u), 0ull);
+    // DMATag 1: QWC=0, ID=7 (END)
+    push_qw(chain, 0ull | (7ull << 28u), 0ull);
+    std::memcpy(rdram.data() + 0x00130000u, chain.data(), chain.size() * sizeof(uint64_t));
+
+    // Kick GIF DMA Channel 2 in Source Chain Mode (D2_TADR=0x00130000, D2_CHCR=0x105 [MOD=1, STR=1])
+    parser.begin_frame();
+    runtime.Store32(rdram.data(), &ctx, vitags::kEeD2TadrAddr, 0x00130000u);
+    runtime.Store32(rdram.data(), &ctx, vitags::kEeD2ChcrAddr, 0x00000105u);
+    VGS_CHECK(parser.vertices().size() == 6u);
+    std::cout << "[PASS] PS2 Source Chain DMA (REF -> END) + EE BIOS syscalls -> 6 VitaGS vertices\n";
+}
+
 } // namespace
 
 int main() {
@@ -220,6 +267,7 @@ int main() {
     test_vram_image_upload_and_textured_batch();
     test_psmt8_psmt4_and_ct16_clut_decode();
     test_recompiled_ps2_elf_kicks_gif_dma();
+    test_source_chain_dma_and_ee_syscalls();
     std::cout << "ALL VITAGS HOST TESTS PASSED!\n";
     return 0;
 }

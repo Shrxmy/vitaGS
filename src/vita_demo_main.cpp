@@ -111,6 +111,10 @@ int main() {
     // Upload our 64x64 RGBA32 PS2 texture once into GS VRAM via GIFMode::Image!
     upload_demo_texture(parser);
 
+    // Interactive player position driven by PS Vita D-Pad -> recompiled PS2 MIPS ELF!
+    float player_x = 296.0f;
+    float player_y = 350.0f;
+
     float angle = 0.0f;
     std::vector<uint64_t> gif_buf;
     gif_buf.reserve(128);
@@ -121,6 +125,20 @@ int main() {
         if (pad.buttons & SCE_CTRL_START) {
             break;
         }
+
+        // Map PS Vita D-Pad / Face buttons -> PS2 DualShock 2 pad state
+        uint32_t ps2_pad = 0u;
+        if (pad.buttons & SCE_CTRL_UP)    { ps2_pad |= vitags::kPadUp;    player_y -= 4.0f; }
+        if (pad.buttons & SCE_CTRL_DOWN)  { ps2_pad |= vitags::kPadDown;  player_y += 4.0f; }
+        if (pad.buttons & SCE_CTRL_LEFT)  { ps2_pad |= vitags::kPadLeft;  player_x -= 4.0f; }
+        if (pad.buttons & SCE_CTRL_RIGHT) { ps2_pad |= vitags::kPadRight; player_x += 4.0f; }
+        if (pad.buttons & SCE_CTRL_CROSS) { ps2_pad |= vitags::kPadCross; }
+        ps2_runtime.mini().set_pad_buttons(ps2_pad);
+
+        if (player_x < 0.0f)   player_x = 0.0f;
+        if (player_x > 592.0f) player_x = 592.0f;
+        if (player_y < 0.0f)   player_y = 0.0f;
+        if (player_y > 400.0f) player_y = 400.0f;
 
         gif_buf.clear();
 
@@ -187,9 +205,10 @@ int main() {
 
         // Now execute the REAL multi-function recompiled PS2 program `entry_0x1000c0`:
         // it saves $ra/$s0 on the guest stack, builds a 5-qword golden 48x48 PS2 SPRITE
-        // packet in EE RDRAM via JAL -> sub_00100028, and kicks GIF DMA via JAL -> sub_00100000!
-        const uint32_t box_x = static_cast<uint32_t>(296.0f + std::sin(angle * 2.0f) * 220.0f);
-        const uint32_t box_y = static_cast<uint32_t>(360.0f + std::cos(angle * 3.0f) * 24.0f);
+        // packet at (player_x, player_y) in EE RDRAM via JAL -> sub_00100028, and kicks
+        // GIF DMA via JAL -> sub_00100000! Move it live with the Vita D-Pad!
+        const uint32_t box_x = static_cast<uint32_t>(player_x);
+        const uint32_t box_y = static_cast<uint32_t>(player_y);
         cpu_ctx.r[29].lo = 0x001F0000u;     // $sp
         cpu_ctx.r[4].lo  = 0x00120000u;     // $a0 = guest RDRAM scratch buffer for MIPS-built GIF packet
         cpu_ctx.r[5].lo  = box_x;           // $a1 = X px
