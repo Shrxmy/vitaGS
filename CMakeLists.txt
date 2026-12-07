@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_library(vitags_core STATIC
     src/gif_parser.cpp
     src/gxm_backend.cpp
+    src/texture_decode.cpp
 )
 target_include_directories(vitags_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

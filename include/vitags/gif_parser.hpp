@@ -65,17 +65,23 @@ struct VitaGsVertex {
     uint32_t rgba; // Packed ABGR8888 (PS2 RGBAQ -> Vita U8N color)
 };
 
-/// Active texture descriptor decoded from `TEX0_1` / `TEX0_2`.
+/// Active texture descriptor decoded from `TEX0_1` / `TEX0_2` (including CLUT fields!).
 struct GsTextureDesc {
     uint32_t base_bytes = 0;  // TBP0 * 256
     uint32_t stride_px = 64;  // TBW * 64
-    uint8_t psm = 0;          // 0x00 = PSMCT32 (RGBA32)
+    uint8_t psm = 0;          // 0x00=PSMCT32, 0x02=PSMCT16, 0x13=PSMT8, 0x14=PSMT4
     uint32_t width = 64;      // 1 << TW
     uint32_t height = 64;     // 1 << TH
+    uint32_t cbp_bytes = 0;   // CBP * 256 (CLUT palette base in VRAM)
+    uint8_t cpsm = 0;         // CLUT pixel format (0x0=PSMCT32, 0x2=PSMCT16)
+    uint8_t csm = 0;          // 0=CSM1 (swizzled 256-color), 1=CSM2 (linear)
+    uint8_t csa = 0;          // CLUT entry offset in 16-entry units
 
     bool operator==(const GsTextureDesc &o) const noexcept {
         return base_bytes == o.base_bytes && stride_px == o.stride_px &&
-               psm == o.psm && width == o.width && height == o.height;
+               psm == o.psm && width == o.width && height == o.height &&
+               cbp_bytes == o.cbp_bytes && cpsm == o.cpsm &&
+               csm == o.csm && csa == o.csa;
     }
     bool operator!=(const GsTextureDesc &o) const noexcept { return !(*this == o); }
 };

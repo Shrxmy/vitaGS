@@ -10,6 +10,7 @@
  */
 
 #include "vitags/gxm_backend.hpp"
+#include "vitags/texture_decode.hpp"
 
 #if defined(__vita__)
 
@@ -174,16 +175,8 @@ struct GxmBackend::Impl {
         const uint32_t h = std::clamp<uint32_t>(desc.height, 8u, kMaxTexDim);
 
         if (!has_cached_tex || cached_tex_desc != desc || cached_vram_gen != vram_gen) {
-            // Copy linear RGBA32 rows from virtual PS2 VRAM into GPU texture memory.
-            const uint32_t stride_px = std::max<uint32_t>(desc.stride_px, w);
-            for (uint32_t row = 0; row < h; ++row) {
-                const size_t src_off = static_cast<size_t>(desc.base_bytes) +
-                                       static_cast<size_t>(row) * stride_px * 4u;
-                const size_t dst_off = static_cast<size_t>(row) * w * 4u;
-                if (src_off + w * 4u <= vram.size() && dst_off + w * 4u <= kTexStagingBytes) {
-                    std::memcpy(tex_mem + dst_off, vram.data() + src_off, w * 4u);
-                }
-            }
+            // Decode PSMCT32, PSMCT16, PSMT8, or PSMT4 (+ CLUT) from PS2 VRAM into linear GPU texture memory.
+            decode_gs_texture_rgba32(desc, vram.data(), vram.size(), tex_mem, w, h);
             sceGxmTextureInitLinear(
                 &active_gxm_tex,
                 tex_mem,

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "vitags/gif_parser.hpp"
+#include "vitags/texture_decode.hpp"
 #include "vitags/vu_neon.hpp"
 
 #define VGS_CHECK(expr)                                                               \
@@ -124,12 +125,69 @@ void test_vram_image_upload_and_textured_batch() {
     std::cout << "[PASS] PS2 BITBLTBUF/IMAGE VRAM upload + TEX0_1 + UV normalization\n";
 }
 
+void test_psmt8_psmt4_and_ct16_clut_decode() {
+    std::vector<uint8_t> vram(vitags::kPs2VramBytes, 0u);
+
+    // 1) PSMT8 with CSM1 swizzle: index 8 maps to swizzled CLUT slot 16!
+    const uint32_t clut_base = 0x20000u; // CBP = 0x200
+    const uint32_t swizzled_slot = vitags::csm1_swizzle_index(8u);
+    VGS_CHECK(swizzled_slot == 16u);
+    vram[clut_base + swizzled_slot * 4u + 0] = 0x11u;
+    vram[clut_base + swizzled_slot * 4u + 1] = 0x22u;
+    vram[clut_base + swizzled_slot * 4u + 2] = 0x33u;
+    vram[clut_base + swizzled_slot * 4u + 3] = 0xFFu;
+
+    const uint32_t tex8_base = 0x10000u;
+    vram[tex8_base] = 8u; // pixel (0,0) -> index 8
+
+    vitags::GsTextureDesc d8{};
+    d8.base_bytes = tex8_base;
+    d8.stride_px  = 64u;
+    d8.psm        = vitags::kGsPsmT8;
+    d8.width      = 8u;
+    d8.height     = 8u;
+    d8.cbp_bytes  = clut_base;
+    d8.cpsm       = vitags::kGsPsmCt32;
+    d8.csm        = 0u; // CSM1 swizzled!
+
+    std::vector<uint8_t> out8(8u * 8u * 4u, 0u);
+    vitags::decode_gs_texture_rgba32(d8, vram.data(), vram.size(), out8.data(), 8u, 8u);
+    VGS_CHECK(out8[0] == 0x11u && out8[1] == 0x22u && out8[2] == 0x33u && out8[3] == 0xFFu);
+
+    // 2) PSMT4: byte 0x31 -> even pixel = nibble 1, odd pixel = nibble 3 (with CSA=1 -> +16 offset)
+    const uint32_t tex4_base = 0x18000u;
+    vram[tex4_base] = 0x31u;
+    // CLUT entry (16 + 1) = Red, entry (16 + 3) = Green
+    vram[clut_base + 17u * 4u + 0] = 0xFFu;
+    vram[clut_base + 17u * 4u + 3] = 0xFFu;
+    vram[clut_base + 19u * 4u + 1] = 0xFFu;
+    vram[clut_base + 19u * 4u + 3] = 0xFFu;
+
+    vitags::GsTextureDesc d4{};
+    d4.base_bytes = tex4_base;
+    d4.stride_px  = 64u;
+    d4.psm        = vitags::kGsPsmT4;
+    d4.width      = 8u;
+    d4.height     = 8u;
+    d4.cbp_bytes  = clut_base;
+    d4.cpsm       = vitags::kGsPsmCt32;
+    d4.csa        = 1u;
+
+    std::vector<uint8_t> out4(8u * 8u * 4u, 0u);
+    vitags::decode_gs_texture_rgba32(d4, vram.data(), vram.size(), out4.data(), 8u, 8u);
+    VGS_CHECK(out4[0] == 0xFFu && out4[1] == 0x00u && out4[3] == 0xFFu);
+    VGS_CHECK(out4[4] == 0x00u && out4[5] == 0xFFu && out4[7] == 0xFFu);
+
+    std::cout << "[PASS] PS2 PSMT8 (CSM1 swizzle) + PSMT4 (CSA nibbles) CLUT decoding\n";
+}
+
 } // namespace
 
 int main() {
     test_packed_triangle_and_sprite();
     test_vu_mat4_transform();
     test_vram_image_upload_and_textured_batch();
+    test_psmt8_psmt4_and_ct16_clut_decode();
     std::cout << "ALL VITAGS HOST TESTS PASSED!\n";
     return 0;
 }

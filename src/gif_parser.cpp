@@ -104,11 +104,19 @@ void GifParser::write_gs_reg(uint8_t reg_addr, uint64_t val) {
             const uint8_t psm   = static_cast<uint8_t>((val >> 20u) & 0x3Fu);
             const uint32_t tw   = static_cast<uint32_t>((val >> 26u) & 0xFu);
             const uint32_t th   = static_cast<uint32_t>((val >> 30u) & 0xFu);
+            const uint32_t cbp  = static_cast<uint32_t>((val >> 37u) & 0x3FFFu);
+            const uint8_t cpsm  = static_cast<uint8_t>((val >> 51u) & 0xFu);
+            const uint8_t csm   = static_cast<uint8_t>((val >> 55u) & 0x1u);
+            const uint8_t csa   = static_cast<uint8_t>((val >> 56u) & 0x1Fu);
             ctx_.tex0.base_bytes = tbp0 * 256u;
             ctx_.tex0.stride_px  = (tbw == 0u ? 1u : tbw) * 64u;
             ctx_.tex0.psm        = psm;
             ctx_.tex0.width      = decode_tex_dim(tw);
             ctx_.tex0.height     = decode_tex_dim(th);
+            ctx_.tex0.cbp_bytes  = cbp * 256u;
+            ctx_.tex0.cpsm       = cpsm;
+            ctx_.tex0.csm        = csm;
+            ctx_.tex0.csa        = csa;
             break;
         }
         case 0x0C: // XYZF3 (no drawing kick)
@@ -203,35 +211,87 @@ void GifParser::handle_reglist_reg(uint8_t desc, uint64_t val) {
 }
 
 void GifParser::upload_image_qword(const uint8_t *qword16) {
-    if (!ctx_.trx_active || ctx_.trx_dpsm != 0u) {
-        // Phase 2 supports PSMCT32 (RGBA32: 4 pixels per 128-bit qword).
+    if (!ctx_.trx_active) {
         return;
     }
 
-    for (uint32_t p = 0; p < 4u; ++p) {
-        if (ctx_.trx_cur_y >= ctx_.trx_rrh) {
-            ctx_.trx_active = false;
-            return;
-        }
-
-        const uint32_t px = ctx_.trx_dsax + ctx_.trx_cur_x;
-        const uint32_t py = ctx_.trx_dsay + ctx_.trx_cur_y;
-        const size_t dst_off =
-            static_cast<size_t>(ctx_.trx_dbp_bytes) +
-            (static_cast<size_t>(py) * ctx_.trx_dbw_px + px) * 4u;
-
-        if (dst_off + 4u <= vram_.size()) {
-            const uint8_t *src = qword16 + p * 4u;
-            vram_[dst_off + 0] = src[0];
-            vram_[dst_off + 1] = src[1];
-            vram_[dst_off + 2] = src[2];
-            vram_[dst_off + 3] = static_cast<uint8_t>(std::min<uint32_t>(static_cast<uint32_t>(src[3]) * 2u, 255u));
-        }
-
+    auto advance_pixel = [&]() {
         ctx_.trx_cur_x++;
         if (ctx_.trx_cur_x >= ctx_.trx_rrw) {
             ctx_.trx_cur_x = 0;
             ctx_.trx_cur_y++;
+        }
+    };
+
+    if (ctx_.trx_dpsm == 0x00u) {
+        // PSMCT32: 4 RGBA32 pixels per 128-bit qword
+        for (uint32_t p = 0; p < 4u; ++p) {
+            if (ctx_.trx_cur_y >= ctx_.trx_rrh) {
+                ctx_.trx_active = false;
+                return;
+            }
+            const uint32_t px = ctx_.trx_dsax + ctx_.trx_cur_x;
+            const uint32_t py = ctx_.trx_dsay + ctx_.trx_cur_y;
+            const size_t dst = static_cast<size_t>(ctx_.trx_dbp_bytes) +
+                               (static_cast<size_t>(py) * ctx_.trx_dbw_px + px) * 4u;
+            if (dst + 4u <= vram_.size()) {
+                const uint8_t *src = qword16 + p * 4u;
+                vram_[dst + 0] = src[0];
+                vram_[dst + 1] = src[1];
+                vram_[dst + 2] = src[2];
+                vram_[dst + 3] = static_cast<uint8_t>(std::min<uint32_t>(static_cast<uint32_t>(src[3]) * 2u, 255u));
+            }
+            advance_pixel();
+        }
+    } else if (ctx_.trx_dpsm == 0x02u || ctx_.trx_dpsm == 0x0Au) {
+        // PSMCT16 / PSMCT16S: 8 pixels (16-bit) per qword
+        for (uint32_t p = 0; p < 8u; ++p) {
+            if (ctx_.trx_cur_y >= ctx_.trx_rrh) {
+                ctx_.trx_active = false;
+                return;
+            }
+            const uint32_t px = ctx_.trx_dsax + ctx_.trx_cur_x;
+            const uint32_t py = ctx_.trx_dsay + ctx_.trx_cur_y;
+            const size_t dst = static_cast<size_t>(ctx_.trx_dbp_bytes) +
+                               (static_cast<size_t>(py) * ctx_.trx_dbw_px + px) * 2u;
+            if (dst + 2u <= vram_.size()) {
+                vram_[dst + 0] = qword16[p * 2u + 0];
+                vram_[dst + 1] = qword16[p * 2u + 1];
+            }
+            advance_pixel();
+        }
+    } else if (ctx_.trx_dpsm == 0x13u) {
+        // PSMT8: 16 indexed bytes per qword
+        for (uint32_t p = 0; p < 16u; ++p) {
+            if (ctx_.trx_cur_y >= ctx_.trx_rrh) {
+                ctx_.trx_active = false;
+                return;
+            }
+            const uint32_t px = ctx_.trx_dsax + ctx_.trx_cur_x;
+            const uint32_t py = ctx_.trx_dsay + ctx_.trx_cur_y;
+            const size_t dst = static_cast<size_t>(ctx_.trx_dbp_bytes) +
+                               static_cast<size_t>(py) * ctx_.trx_dbw_px + px;
+            if (dst < vram_.size()) {
+                vram_[dst] = qword16[p];
+            }
+            advance_pixel();
+        }
+    } else if (ctx_.trx_dpsm == 0x14u) {
+        // PSMT4: 32 4-bit pixels (16 bytes) per qword
+        for (uint32_t b = 0; b < 16u; ++b) {
+            if (ctx_.trx_cur_y >= ctx_.trx_rrh) {
+                ctx_.trx_active = false;
+                return;
+            }
+            const uint32_t px = ctx_.trx_dsax + ctx_.trx_cur_x;
+            const uint32_t py = ctx_.trx_dsay + ctx_.trx_cur_y;
+            const size_t dst = static_cast<size_t>(ctx_.trx_dbp_bytes) +
+                               (static_cast<size_t>(py) * ctx_.trx_dbw_px + px) / 2u;
+            if (dst < vram_.size()) {
+                vram_[dst] = qword16[b];
+            }
+            advance_pixel();
+            advance_pixel();
         }
     }
 }
