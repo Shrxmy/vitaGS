@@ -1,13 +1,16 @@
 /*
- * VitaGS — Drop-In `GSRasterBackend` Adapter for `ran-j/PS2Recomp` (`ps2xRuntime`)
+ * VitaGS — Drop-In Hardware `GSRasterBackend` Adapter for `ran-j/PS2Recomp`
  *
- * Implements `ran-j/PS2Recomp`'s exact `GSRasterBackend` virtual interface
- * (`runtime/gs/gs_backend.h`) directly on top of VitaGS's hardware `sceGxm`
+ * Implements `ran-j/PS2Recomp`'s `GSRasterBackend` virtual interface
+ * (`runtime/gs/gs_backend.h`) directly on top of VitaGS's PowerVR SGX `sceGxm`
  * renderer + PS2 texture decoder (`PSMCT32`, `PSMCT16`, `PSMT8`, `PSMT4` + CLUT).
  *
- * Drop this header into `ps2xRuntime` on `PLATFORM_VITA` to bypass the 178 KB
- * CPU software rasterizer (`gs_cpu_backend.cpp`) and the 4-layer
- * `raylib -> SDL2 -> gl4es -> PVR_PSP2` stack!
+ * Threading model:
+ *   - `gameThread` calls `Submit()`, `UploadImage()`, `ClearFramebuffer()`, etc.
+ *     which record vertices/batches under `mutex_` and write to shared PS2 VRAM.
+ *   - Main thread calls `Present()` (inside `UploadFrame`) which atomically swaps
+ *     the completed frame into `render_vertices_`/`render_batches_`, then
+ *     `draw_to_gxm()` submits all batches directly to `sceGxm` inside `BeginDrawing()`.
  *
  * Credit: Targets `ran-j/PS2Recomp` (https://github.com/ran-j/PS2Recomp).
  * License: MIT
@@ -19,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "runtime/gs/gs_backend.h"
@@ -32,23 +36,23 @@ namespace vitags {
 class VitaGSRasterBackend final : public GSRasterBackend {
 public:
     VitaGSRasterBackend() = default;
-    ~VitaGSRasterBackend() override {
-        gxm_.shutdown();
-    }
+    ~VitaGSRasterBackend() override = default;
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override {
+        std::lock_guard<std::mutex> lock(mutex_);
         vram_ = vram;
         vram_size_ = vramSize;
         vram_generation_ = 1u;
-        scene_open_ = false;
-        (void)gxm_.init(65536u);
-        frame_vertices_.reserve(8192);
-        frame_batches_.reserve(128);
+        pending_vertices_.reserve(8192);
+        pending_batches_.reserve(128);
+        render_vertices_.reserve(8192);
+        render_batches_.reserve(128);
     }
 
     void Reset() override {
-        frame_vertices_.clear();
-        frame_batches_.clear();
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending_vertices_.clear();
+        pending_batches_.clear();
         trx_active_ = false;
         trx_snapshot_ = GSTransferSnapshot{};
         vram_generation_++;
@@ -58,7 +62,7 @@ public:
         if (batch.vertexCount == 0u) {
             return;
         }
-        ensure_scene_open();
+        std::lock_guard<std::mutex> lock(mutex_);
 
         const auto &st = batch.state;
         const float fb_w = static_cast<float>(std::max<uint32_t>(
@@ -68,6 +72,16 @@ public:
                                : 448.0f;
         const float ofx = static_cast<float>(st.context.xyoffset.ofx) / 16.0f;
         const float ofy = static_cast<float>(st.context.xyoffset.ofy) / 16.0f;
+
+        // Keep 4:3 PS2 aspect ratio centered on PS Vita's 16:9 (960x544) OLED.
+        constexpr float kAspectX = (640.0f / 448.0f) / (960.0f / 544.0f);
+
+        // PS2 GS TEST_1: bit 16 = ZTE, bits 17..18 = ZTST (0=NEVER, 1=ALWAYS, 2=GEQUAL, 3=GREATER)
+        const bool zte = ((st.context.test >> 16u) & 1u) != 0u;
+        const uint32_t ztst = static_cast<uint32_t>((st.context.test >> 17u) & 3u);
+        const bool is_sprite = (st.prim.type == GS_PRIM_SPRITE);
+        const bool depth_test = zte && (ztst >= 2u) && !is_sprite;
+        const bool depth_write = (st.context.zbuf.zmask == 0u) && !is_sprite;
 
         GsTextureDesc tex{};
         tex.base_bytes = st.context.tex0.tbp0 * 256u;
@@ -83,15 +97,31 @@ public:
         auto convert_vert = [&](const GSVertex &src) -> VitaGsVertex {
             const float px = src.x - ofx;
             const float py = src.y - ofy;
-            float u = st.prim.fst ? (static_cast<float>(src.u) / (16.0f * static_cast<float>(tex.width)))
-                                  : (src.q != 0.0f ? (src.s / src.q) : src.s);
-            float v = st.prim.fst ? (static_cast<float>(src.v) / (16.0f * static_cast<float>(tex.height)))
-                                  : (src.q != 0.0f ? (src.t / src.q) : src.t);
+            const float u = st.prim.fst
+                                ? (static_cast<float>(src.u) / (16.0f * static_cast<float>(tex.width)))
+                                : (src.q != 0.0f ? (src.s / src.q) : src.s);
+            const float v = st.prim.fst
+                                ? (static_cast<float>(src.v) / (16.0f * static_cast<float>(tex.height)))
+                                : (src.q != 0.0f ? (src.t / src.q) : src.t);
+            // PS2 GS color channels peak at 0x80 for textured/modulate and 0xFF for solid;
+            // scale alpha 0x80 -> 0xFF for sceGxm blending.
             const uint32_t scaled_a = std::min<uint32_t>(static_cast<uint32_t>(src.a) * 2u, 255u);
+            // PS2 uses larger-Z = closer (ZGEQUAL); normalize by the active ZBUF format
+            // (32-bit, 24-bit, or 16-bit) and invert into [0, 1] so sceGxm LESS_EQUAL matches!
+            // Without format-aware normalization, 32-bit Z values > 0xFFFFFF clamp to 1.0 and z-fight.
+            double z_max = 16777215.0;
+            switch (st.context.zbuf.psm & 0x0Fu) {
+                case 0x00u: z_max = 4294967295.0; break; // GS_PSMZ_32
+                case 0x01u: z_max = 16777215.0;   break; // GS_PSMZ_24
+                case 0x02u:
+                case 0x0Au: z_max = 65535.0;      break; // GS_PSMZ_16 / GS_PSMZ_16S
+                default:    z_max = 16777215.0;   break;
+            }
+            const float norm_z = static_cast<float>(std::clamp(src.z / z_max, 0.0, 1.0));
             VitaGsVertex out{};
-            out.x    = (px / (fb_w * 0.5f)) - 1.0f;
+            out.x    = ((px / (fb_w * 0.5f)) - 1.0f) * kAspectX;
             out.y    = 1.0f - (py / (fb_h * 0.5f));
-            out.z    = static_cast<float>(std::clamp(src.z / 16777215.0, 0.0, 1.0));
+            out.z    = 1.0f - norm_z;
             out.u    = u;
             out.v    = v;
             out.rgba = static_cast<uint32_t>(src.r) |
@@ -102,28 +132,37 @@ public:
         };
 
         auto push_tri = [&](const VitaGsVertex &v0, const VitaGsVertex &v1, const VitaGsVertex &v2) {
+            uint32_t tex_slot = 0u;
+            if (st.prim.tme && vram_) {
+                tex_slot = snapshot_texture_locked(tex);
+            }
             const bool need_new =
-                frame_batches_.empty() ||
-                frame_batches_.back().textured != st.prim.tme ||
-                (st.prim.tme && (frame_batches_.back().tex != tex ||
-                                 frame_batches_.back().vram_generation != vram_generation_));
+                pending_batches_.empty() ||
+                pending_batches_.back().textured != st.prim.tme ||
+                pending_batches_.back().depth_test != depth_test ||
+                pending_batches_.back().depth_write != depth_write ||
+                (st.prim.tme && pending_batches_.back().vram_generation != tex_slot);
             if (need_new) {
                 VitaGsDrawBatch b{};
-                b.first_vertex    = static_cast<uint32_t>(frame_vertices_.size());
+                b.first_vertex    = static_cast<uint32_t>(pending_vertices_.size());
                 b.vertex_count    = 0;
                 b.textured        = st.prim.tme;
                 b.alpha_blend     = st.prim.abe;
+                b.depth_test      = depth_test;
+                b.depth_write     = depth_write;
                 b.tex             = tex;
-                b.vram_generation = vram_generation_;
-                frame_batches_.push_back(b);
+                // Store the pre-decoded texture index in `vram_generation` so `draw_batch_list`
+                // binds the exact VRAM snapshot from the moment this batch was submitted!
+                b.vram_generation = tex_slot;
+                pending_batches_.push_back(b);
             }
-            frame_vertices_.push_back(v0);
-            frame_vertices_.push_back(v1);
-            frame_vertices_.push_back(v2);
-            frame_batches_.back().vertex_count += 3u;
+            pending_vertices_.push_back(v0);
+            pending_vertices_.push_back(v1);
+            pending_vertices_.push_back(v2);
+            pending_batches_.back().vertex_count += 3u;
         };
 
-        if (st.prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2u) {
+        if (is_sprite && batch.vertexCount >= 2u) {
             const VitaGsVertex tl = convert_vert(batch.vertices[0]);
             const VitaGsVertex br = convert_vert(batch.vertices[1]);
             VitaGsVertex tr = br;
@@ -143,11 +182,12 @@ public:
     }
 
     void LoadClut(const GSTex0Reg & /*tex0*/, const GSTexClutReg & /*texclut*/) override {
-        // CLUT data lives directly in shared PS2 VRAM; bump generation so GPU texture cache refreshes.
+        std::lock_guard<std::mutex> lock(mutex_);
         vram_generation_++;
     }
 
     void BeginTransfer(const GSTransferCommand &command) override {
+        std::lock_guard<std::mutex> lock(mutex_);
         trx_cmd_ = command;
         trx_active_ = (command.direction == 0u) && command.trxreg.rrw > 0u && command.trxreg.rrh > 0u;
         trx_snapshot_.x = 0;
@@ -158,6 +198,7 @@ public:
     }
 
     void UploadImage(const uint8_t *data, uint32_t sizeBytes) override {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!trx_active_ || !vram_ || !data || sizeBytes == 0u) {
             return;
         }
@@ -204,45 +245,88 @@ public:
     void Flush() override {}
 
     void TextureFlush() override {
+        std::lock_guard<std::mutex> lock(mutex_);
         vram_generation_++;
     }
 
     void Sync(GSSyncReason /*reason*/) override {}
 
-    PresentationFrame Present(const GSPresentationRequest & /*request*/) override {
-        if (scene_open_) {
-            // Hardware presentation straight to PS Vita OLED/LCD via sceGxm (no CPU readback!).
-            for (const auto &b : frame_batches_) {
-                if (b.vertex_count >= 3u) {
-                    gxm_.draw_triangles(frame_vertices_.data() + b.first_vertex, b.vertex_count);
-                }
-            }
-            gxm_.end_scene_and_present();
-            scene_open_ = false;
+    /// Called by the EE game thread at VSync (`sceGsSyncV`) to atomically publish
+    /// a 100% completed frame (clear + 3D + 2D HUD) so the main thread never
+    /// renders a half-submitted frame!
+    void commit_frame() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!pending_batches_.empty()) {
+            render_vertices_.swap(pending_vertices_);
+            render_batches_.swap(pending_batches_);
+            render_textures_.swap(pending_textures_);
+            pending_vertices_.clear();
+            pending_batches_.clear();
+            pending_textures_.clear();
+            explicit_commits_ = true;
         }
-        frame_vertices_.clear();
-        frame_batches_.clear();
-        return PresentationFrame{};
+    }
+
+    PresentationFrame Present(const GSPresentationRequest & /*request*/) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!explicit_commits_ && !pending_batches_.empty()) {
+            render_vertices_.swap(pending_vertices_);
+            render_batches_.swap(pending_batches_);
+            render_textures_.swap(pending_textures_);
+            pending_vertices_.clear();
+            pending_batches_.clear();
+            pending_textures_.clear();
+        }
+        PresentationFrame frame{};
+        frame.width = 640u;
+        frame.height = 448u;
+        return frame;
+    }
+
+    /// Invoked on the main thread inside `DrawTexturePro` to rasterize all latched
+    /// PS2 primitives directly on PowerVR SGX hardware!
+    void draw_to_gxm(GxmBackend &gxm) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (render_batches_.empty() || render_vertices_.empty()) {
+            return;
+        }
+        std::vector<GxmBackend::PredecodedTexture> tex_views;
+        tex_views.reserve(render_textures_.size());
+        for (const auto &t : render_textures_) {
+            tex_views.push_back({t.width, t.height, t.rgba.data()});
+        }
+        gxm.draw_batch_list(
+            render_vertices_.data(),
+            render_vertices_.size(),
+            render_batches_.data(),
+            render_batches_.size(),
+            vram_,
+            tex_views.empty() ? nullptr : tex_views.data(),
+            tex_views.size());
     }
 
     bool ClearFramebuffer(const GSContext & /*context*/, uint32_t rgba) override {
-        ensure_scene_open();
+        std::lock_guard<std::mutex> lock(mutex_);
+        constexpr float kAspectX = (640.0f / 448.0f) / (960.0f / 544.0f);
         VitaGsVertex quad[6]{};
-        const float xs[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+        const float xs[4] = {-kAspectX, kAspectX, kAspectX, -kAspectX};
         const float ys[4] = {1.0f, 1.0f, -1.0f, -1.0f};
         const int idx[6] = {0, 1, 2, 0, 2, 3};
         for (int i = 0; i < 6; ++i) {
             quad[i].x = xs[idx[i]];
             quad[i].y = ys[idx[i]];
+            quad[i].z = 1.0f;
             quad[i].rgba = rgba;
         }
         VitaGsDrawBatch b{};
-        b.first_vertex = static_cast<uint32_t>(frame_vertices_.size());
+        b.first_vertex = static_cast<uint32_t>(pending_vertices_.size());
         b.vertex_count = 6u;
         b.textured = false;
-        frame_batches_.push_back(b);
+        b.depth_test = false;
+        b.depth_write = true;
+        pending_batches_.push_back(b);
         for (int i = 0; i < 6; ++i) {
-            frame_vertices_.push_back(quad[i]);
+            pending_vertices_.push_back(quad[i]);
         }
         return true;
     }
@@ -252,6 +336,7 @@ public:
     }
 
     uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!vram_) {
             return 0u;
         }
@@ -266,6 +351,7 @@ public:
     }
 
     void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!vram_) {
             return;
         }
@@ -279,35 +365,63 @@ public:
     }
 
     void SnapshotVram(std::vector<uint8_t> &out) const override {
+        std::lock_guard<std::mutex> lock(mutex_);
         if (vram_ && vram_size_ > 0u) {
             out.assign(vram_, vram_ + vram_size_);
         }
     }
 
     GSTransferSnapshot GetTransferSnapshot() const override {
+        std::lock_guard<std::mutex> lock(mutex_);
         return trx_snapshot_;
     }
 
 private:
-    void ensure_scene_open() {
-        if (!scene_open_) {
-            gxm_.begin_scene();
-            scene_open_ = true;
+    struct DecodedTexSnapshot {
+        GsTextureDesc desc{};
+        uint32_t vram_gen = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::vector<uint32_t> rgba;
+    };
+
+    uint32_t snapshot_texture_locked(const GsTextureDesc &desc) {
+        for (size_t i = 0; i < pending_textures_.size(); ++i) {
+            if (pending_textures_[i].desc == desc &&
+                pending_textures_[i].vram_gen == vram_generation_) {
+                return static_cast<uint32_t>(i);
+            }
         }
+        const uint32_t w = std::clamp<uint32_t>(desc.width, 8u, 1024u);
+        const uint32_t h = std::clamp<uint32_t>(desc.height, 8u, 1024u);
+        DecodedTexSnapshot snap{};
+        snap.desc     = desc;
+        snap.vram_gen = vram_generation_;
+        snap.width    = w;
+        snap.height   = h;
+        snap.rgba.resize(static_cast<size_t>(w) * h);
+        decode_gs_texture_rgba32(
+            desc, vram_, vram_size_, reinterpret_cast<uint8_t *>(snap.rgba.data()), w, h);
+        pending_textures_.push_back(std::move(snap));
+        return static_cast<uint32_t>(pending_textures_.size() - 1u);
     }
 
-    GxmBackend gxm_{};
+    mutable std::mutex mutex_;
     uint8_t *vram_ = nullptr;
     uint32_t vram_size_ = 0;
     uint32_t vram_generation_ = 0;
-    bool scene_open_ = false;
 
     GSTransferCommand trx_cmd_{};
     GSTransferSnapshot trx_snapshot_{};
     bool trx_active_ = false;
 
-    std::vector<VitaGsVertex> frame_vertices_;
-    std::vector<VitaGsDrawBatch> frame_batches_;
+    std::vector<VitaGsVertex> pending_vertices_;
+    std::vector<VitaGsDrawBatch> pending_batches_;
+    std::vector<DecodedTexSnapshot> pending_textures_;
+    std::vector<VitaGsVertex> render_vertices_;
+    std::vector<VitaGsDrawBatch> render_batches_;
+    std::vector<DecodedTexSnapshot> render_textures_;
+    bool explicit_commits_ = false;
 };
 
 } // namespace vitags

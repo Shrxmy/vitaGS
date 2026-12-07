@@ -162,6 +162,23 @@ inline bool &quit_requested() {
     return flag;
 }
 
+using HardwareDrawFn = void (*)(vitags::GxmBackend &, void *);
+
+inline HardwareDrawFn &hw_draw_fn() {
+    static HardwareDrawFn fn = nullptr;
+    return fn;
+}
+
+inline void *&hw_draw_user() {
+    static void *user = nullptr;
+    return user;
+}
+
+inline void set_hardware_draw_callback(HardwareDrawFn fn, void *user) {
+    hw_draw_fn() = fn;
+    hw_draw_user() = user;
+}
+
 #if defined(__vita__)
 inline SceCtrlData &cached_pad() {
     static SceCtrlData pad{};
@@ -186,7 +203,7 @@ inline void SetTargetFPS(int) {}
 
 inline void InitWindow(int, int, const char *) {
     if (!vitags_host_shim::initialized()) {
-        vitags_host_shim::initialized() = vitags_host_shim::gxm().init(4096u);
+        vitags_host_shim::initialized() = vitags_host_shim::gxm().init(65536u);
 #if defined(__vita__)
         sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
 #endif
@@ -305,7 +322,14 @@ inline void DrawTexturePro(Texture2D texture,
                            Vector2 /*origin*/,
                            float /*rotation*/,
                            Color /*tint*/) {
-    if (!vitags_host_shim::initialized() || !texture.vitags_pixels) {
+    if (!vitags_host_shim::initialized()) {
+        return;
+    }
+    if (vitags_host_shim::hw_draw_fn()) {
+        vitags_host_shim::hw_draw_fn()(vitags_host_shim::gxm(), vitags_host_shim::hw_draw_user());
+        return;
+    }
+    if (!texture.vitags_pixels) {
         return;
     }
     vitags_host_shim::gxm().draw_rgba_quad(

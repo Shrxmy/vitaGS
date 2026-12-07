@@ -44,6 +44,24 @@ public:
     /// Draws all untextured and hardware-textured batches produced by `parser`.
     void draw_batches(const GifParser &parser);
 
+    /// Pre-decoded RGBA8888 texture snapshot owned by a frame (avoids VRAM overwrite races
+    /// when a PS2 game reuses the same `tbp0` VRAM slot for multiple textures in one frame!).
+    struct PredecodedTexture {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        const uint32_t *rgba = nullptr;
+    };
+
+    /// Draws an explicit vertex + batch list (used by `VitaGSRasterBackend` on the
+    /// main thread to rasterize PS2 geometry directly on PowerVR SGX hardware).
+    void draw_batch_list(const VitaGsVertex *vertices,
+                         size_t vertex_count,
+                         const VitaGsDrawBatch *batches,
+                         size_t batch_count,
+                         const uint8_t *vram,
+                         const PredecodedTexture *predecoded = nullptr,
+                         size_t predecoded_count = 0);
+
     /// Direct untextured triangle draw helper.
     void draw_triangles(const VitaGsVertex *vertices, size_t count);
 

@@ -5,6 +5,8 @@
 #include "ps2_runtime.h"
 #include "ps2_stubs.h"
 #include "ps2_syscalls.h"
+#include "vitags/host_shim/raylib.h"
+#include "vitags/ps2recomp_adapter.hpp"
 
 namespace {
 template <void (*Fn)(uint8_t *, R5900Context *, PS2Runtime *)>
@@ -16,6 +18,15 @@ void hle_return_wrapper(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) 
 void hle_return_zero(uint8_t *, R5900Context *ctx, PS2Runtime *) {
     ctx->pc = getRegU32(ctx, 31);
     setReturnS32(ctx, 0);
+}
+vitags::VitaGSRasterBackend *g_hw_backend = nullptr;
+
+void hle_vsync_and_commit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) {
+    if (g_hw_backend) {
+        g_hw_backend->commit_frame();
+    }
+    ctx->pc = getRegU32(ctx, 31);
+    ps2_stubs::sceGsSyncV(rdram, ctx, runtime);
 }
 } // namespace
 
@@ -91,11 +102,24 @@ int main(int argc, char *argv[]) {
         // Stripped PS2SDK libpad init/update (avoids raw PADMAN 0x8000010F IOP RPC spin)
         override_fn(0x00116F18u, &hle_return_zero);
         override_fn(0x00117360u, &hle_return_zero);
-        // Stripped PS2SDK libgraph graph_wait_vsync (polls GS_CSR bit 3) -> HLE sceGsSyncV
-        // so VSync ticks fire and all 9 3D cubes spin smoothly at 60 FPS!
-        override_fn(0x0011C978u, &hle_return_wrapper<ps2_stubs::sceGsSyncV>);
+        // Stripped PS2SDK libgraph graph_wait_vsync (polls GS_CSR bit 3) -> commit
+        // completed VitaGS hardware frame + HLE sceGsSyncV for tear-free 60 FPS!
+        override_fn(0x0011C978u, &hle_vsync_and_commit);
 
-        VGS_LOG("[VitaGS] 4/4 Entering runtime.run()...\n");
+        // Install VitaGS's hardware PowerVR SGX `sceGxm` rasterizer backend in place
+        // of upstream's CPU software rasterizer (`GSCpuBackend`)!
+        // Setting PS2X_GS_ASYNC=0 keeps PS2Runtime::run() from replacing our backend.
+        ::setenv("PS2X_GS_ASYNC", "0", 1);
+        auto hw_backend = std::make_unique<vitags::VitaGSRasterBackend>();
+        g_hw_backend = hw_backend.get();
+        runtime.gs().setRasterBackend(std::move(hw_backend));
+        vitags_host_shim::set_hardware_draw_callback(
+            [](vitags::GxmBackend &gxm, void *user) {
+                static_cast<vitags::VitaGSRasterBackend *>(user)->draw_to_gxm(gxm);
+            },
+            g_hw_backend);
+
+        VGS_LOG("[VitaGS] 4/4 Entering runtime.run() (Hardware VitaGSRasterBackend active!)...\n");
         std::cerr << "[VitaGS] 4/4 Entering runtime.run()..." << std::endl;
 
         std::atomic<bool> diag_stop{false};
@@ -126,6 +150,8 @@ int main(int argc, char *argv[]) {
         })};
 
         runtime.run();
+        vitags_host_shim::set_hardware_draw_callback(nullptr, nullptr);
+        g_hw_backend = nullptr;
 
         VGS_LOG("[VitaGS] Clean exit.\n");
     } catch (const std::system_error &e) {

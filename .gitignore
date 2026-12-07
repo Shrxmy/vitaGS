@@ -4,6 +4,8 @@ build_vita/
 third_party/
 samples/cubes_demo/recomp_out/
 samples/cubes_demo/cubes_demo.elf
+samples/fate_stay_night/recomp_out/
+samples/fate_stay_night/SLPM_665.13
 PROGRESS.md
 .vscode/
 *.vpk

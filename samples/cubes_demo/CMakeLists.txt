@@ -104,6 +104,15 @@ set_target_properties(CubesDemo_VitaGS PROPERTIES
     UNITY_BUILD ON
     UNITY_BUILD_BATCH_SIZE 32
 )
+set_source_files_properties(
+    "${CMAKE_CURRENT_SOURCE_DIR}/main_vita.cpp"
+    "${CUBES_RECOMP_DIR}/register_functions.cpp"
+    PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON
+)
+set_source_files_properties(
+    "${CUBES_RECOMP_DIR}/register_functions.cpp"
+    PROPERTIES COMPILE_OPTIONS "-O0"
+)
 # VitaSDK's libstdc++ uses weak references for ALL pthread_* symbols (including
 # `pthread_cancel` in `__gthread_active_p()` and `pthread_cond_broadcast` in
 # `__cxa_guard_release`). Whole-archiving `libpthread.a` (~20 KiB) guarantees

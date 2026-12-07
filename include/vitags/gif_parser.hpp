@@ -92,6 +92,8 @@ struct VitaGsDrawBatch {
     uint32_t vertex_count = 0;
     bool textured = false;
     bool alpha_blend = false;
+    bool depth_test = false;
+    bool depth_write = false;
     GsTextureDesc tex{};
     uint32_t vram_generation = 0;
 };

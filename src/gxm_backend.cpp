@@ -34,7 +34,9 @@ namespace {
 constexpr uint32_t kDisplayBufferCount = 2u;
 constexpr uint32_t kDisplayMaxPendingSwaps = 1u;
 constexpr uint32_t kMaxTexDim = 1024u;
-constexpr uint32_t kTexStagingBytes = kMaxTexDim * kMaxTexDim * 4u; // 4 MiB GPU texture pool
+constexpr uint32_t kTexPoolPerFrame = 2u * 1024u * 1024u; // 2 MiB CDRAM per frame
+constexpr uint32_t kTexStagingBytes = kTexPoolPerFrame * kDisplayBufferCount; // 4 MiB double-buffered
+constexpr uint32_t kMaxFrameTextures = 32u;
 
 struct DisplayCallbackData {
     void *address;
@@ -121,13 +123,25 @@ struct GxmBackend::Impl {
     SceGxmFragmentProgram *tex_fp = nullptr;
     const SceGxmProgramParameter *tex_wvp = nullptr;
 
-    // GPU texture cache (single 4 MiB linear staging block for Phase 2)
+    // Double-buffered GPU texture staging pool (2 MiB per frame in CDRAM) with
+    // per-frame bump allocation so multiple PS2 textures in one scene never overwrite
+    // each other before PowerVR's deferred sceGxmEndScene!
+    struct FrameTexEntry {
+        GsTextureDesc desc{};
+        uint32_t vram_gen = 0;
+        SceGxmTexture gxm_tex{};
+    };
     uint8_t *tex_mem = nullptr;
     SceUID tex_uid = -1;
+    uint32_t tex_cursor = 0;
+    uint32_t frame_tex_count = 0;
+    FrameTexEntry frame_textures[kMaxFrameTextures]{};
     SceGxmTexture active_gxm_tex{};
-    GsTextureDesc cached_tex_desc{};
-    uint32_t cached_vram_gen = 0xFFFFFFFFu;
-    bool has_cached_tex = false;
+
+    // Depth-stencil surface for true 3D PS2 Z-buffering
+    void *depth_buf = nullptr;
+    SceUID depth_uid = -1;
+    SceGxmDepthStencilSurface depth_surface{};
 
     void *vdm_ring = nullptr;
     void *vertex_ring = nullptr;
@@ -170,33 +184,101 @@ struct GxmBackend::Impl {
         }
     }
 
-    void bind_texture_pipeline(const GsTextureDesc &desc, uint32_t vram_gen, const std::vector<uint8_t> &vram) {
+    void bind_predecoded_texture(const GxmBackend::PredecodedTexture &pt) {
+        if (!pt.rgba || pt.width == 0u || pt.height == 0u) {
+            return;
+        }
+        const uint32_t w = std::clamp<uint32_t>(pt.width, 8u, kMaxTexDim);
+        const uint32_t h = std::clamp<uint32_t>(pt.height, 8u, kMaxTexDim);
+        const uint32_t stride_px = (w + 7u) & ~7u;
+        const uint32_t bytes = (stride_px * h * 4u + 63u) & ~63u;
+        uint8_t *frame_base = tex_mem + static_cast<size_t>(back_idx) * kTexPoolPerFrame;
+        if (tex_cursor + bytes > kTexPoolPerFrame) {
+            tex_cursor = 0;
+        }
+        uint8_t *dst = frame_base + tex_cursor;
+        tex_cursor += bytes;
+
+        if (stride_px == w) {
+            std::memcpy(dst, pt.rgba, static_cast<size_t>(w) * h * 4u);
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * stride_px * 4u,
+                            pt.rgba + static_cast<size_t>(y) * w,
+                            static_cast<size_t>(w) * 4u);
+            }
+        }
+
+        SceGxmTexture *slot = (frame_tex_count < kMaxFrameTextures)
+                                  ? &frame_textures[frame_tex_count++].gxm_tex
+                                  : &active_gxm_tex;
+        sceGxmTextureInitLinear(slot, dst, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR, w, h, 0);
+        sceGxmTextureSetMinFilter(slot, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        sceGxmTextureSetMagFilter(slot, SCE_GXM_TEXTURE_FILTER_LINEAR);
+        sceGxmTextureSetUAddrMode(slot, SCE_GXM_TEXTURE_ADDR_CLAMP);
+        sceGxmTextureSetVAddrMode(slot, SCE_GXM_TEXTURE_ADDR_CLAMP);
+
+        sceGxmSetVertexProgram(context, tex_vp);
+        sceGxmSetFragmentProgram(context, tex_fp);
+        sceGxmSetFragmentTexture(context, 0, slot);
+        if (tex_wvp) {
+            void *ubuf = nullptr;
+            sceGxmReserveVertexDefaultUniformBuffer(context, &ubuf);
+            sceGxmSetUniformDataF(ubuf, tex_wvp, 0, 16, kIdentityWvp);
+        }
+    }
+
+    void bind_texture_pipeline(const GsTextureDesc &desc, uint32_t vram_gen, const uint8_t *vram, size_t vram_size) {
         const uint32_t w = std::clamp<uint32_t>(desc.width, 8u, kMaxTexDim);
         const uint32_t h = std::clamp<uint32_t>(desc.height, 8u, kMaxTexDim);
+        const uint32_t stride_px = (w + 7u) & ~7u;
 
-        if (!has_cached_tex || cached_tex_desc != desc || cached_vram_gen != vram_gen) {
-            // Decode PSMCT32, PSMCT16, PSMT8, or PSMT4 (+ CLUT) from PS2 VRAM into linear GPU texture memory.
-            decode_gs_texture_rgba32(desc, vram.data(), vram.size(), tex_mem, w, h);
+        // Check if this exact PS2 texture was already decoded into this frame's CDRAM slice.
+        const SceGxmTexture *bound_tex = nullptr;
+        for (uint32_t i = 0; i < frame_tex_count; ++i) {
+            if (frame_textures[i].desc == desc && frame_textures[i].vram_gen == vram_gen) {
+                bound_tex = &frame_textures[i].gxm_tex;
+                break;
+            }
+        }
+
+        if (!bound_tex) {
+            const uint32_t bytes = (stride_px * h * 4u + 63u) & ~63u;
+            uint8_t *frame_base = tex_mem + static_cast<size_t>(back_idx) * kTexPoolPerFrame;
+            if (tex_cursor + bytes > kTexPoolPerFrame) {
+                // Wrap safely if a scene ever exceeds 2 MiB of unique textures.
+                tex_cursor = 0;
+            }
+            uint8_t *dst = frame_base + tex_cursor;
+            tex_cursor += bytes;
+
+            decode_gs_texture_rgba32(desc, vram, vram_size, dst, w, h);
+            SceGxmTexture *slot = (frame_tex_count < kMaxFrameTextures)
+                                      ? &frame_textures[frame_tex_count].gxm_tex
+                                      : &active_gxm_tex;
             sceGxmTextureInitLinear(
-                &active_gxm_tex,
-                tex_mem,
+                slot,
+                dst,
                 SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR,
                 w,
                 h,
                 0);
-            sceGxmTextureSetMinFilter(&active_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
-            sceGxmTextureSetMagFilter(&active_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
-            sceGxmTextureSetUAddrMode(&active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-            sceGxmTextureSetVAddrMode(&active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
+            sceGxmTextureSetMinFilter(slot, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetMagFilter(slot, SCE_GXM_TEXTURE_FILTER_LINEAR);
+            sceGxmTextureSetUAddrMode(slot, SCE_GXM_TEXTURE_ADDR_CLAMP);
+            sceGxmTextureSetVAddrMode(slot, SCE_GXM_TEXTURE_ADDR_CLAMP);
 
-            cached_tex_desc = desc;
-            cached_vram_gen = vram_gen;
-            has_cached_tex  = true;
+            if (frame_tex_count < kMaxFrameTextures) {
+                frame_textures[frame_tex_count].desc     = desc;
+                frame_textures[frame_tex_count].vram_gen = vram_gen;
+                ++frame_tex_count;
+            }
+            bound_tex = slot;
         }
 
         sceGxmSetVertexProgram(context, tex_vp);
         sceGxmSetFragmentProgram(context, tex_fp);
-        sceGxmSetFragmentTexture(context, 0, &active_gxm_tex);
+        sceGxmSetFragmentTexture(context, 0, bound_tex);
         if (tex_wvp) {
             void *ubuf = nullptr;
             sceGxmReserveVertexDefaultUniformBuffer(context, &ubuf);
@@ -393,16 +475,33 @@ bool GxmBackend::init(uint32_t max_vertices) {
         impl_->patcher, impl_->tex_f_id, SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
         SCE_GXM_MULTISAMPLE_NONE, &blend, &texture_v_gxp_start, &impl_->tex_fp);
 
-    // GPU texture staging buffer (4 MiB CDRAM)
+    // GPU texture staging buffer (4 MiB double-buffered CDRAM)
     impl_->tex_mem = static_cast<uint8_t *>(gpu_alloc(
         SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
         kTexStagingBytes,
         SCE_GXM_MEMORY_ATTRIB_READ, &impl_->tex_uid));
 
-    // GPU dynamic vertex + sequential 16-bit index pool
+    // Hardware depth-stencil buffer (S8D24 tiled) for 3D PS2 Z-buffering
+    const uint32_t depth_w = (kVitaDisplayWidth + SCE_GXM_TILE_SIZEX - 1u) & ~(SCE_GXM_TILE_SIZEX - 1u);
+    const uint32_t depth_h = (kVitaDisplayHeight + SCE_GXM_TILE_SIZEY - 1u) & ~(SCE_GXM_TILE_SIZEY - 1u);
+    impl_->depth_buf = gpu_alloc(
+        SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+        depth_w * depth_h * 4u,
+        static_cast<SceGxmMemoryAttribFlags>(SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE),
+        &impl_->depth_uid);
+    sceGxmDepthStencilSurfaceInit(
+        &impl_->depth_surface,
+        SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+        SCE_GXM_DEPTH_STENCIL_SURFACE_TILED,
+        depth_w,
+        impl_->depth_buf,
+        nullptr);
+    sceGxmDepthStencilSurfaceSetForceStoreMode(&impl_->depth_surface, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_DISABLED);
+
+    // Double-buffered GPU dynamic vertex + sequential 16-bit index pool
     impl_->vbuf = static_cast<VitaGsVertex *>(gpu_alloc(
         SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
-        max_vertices * sizeof(VitaGsVertex),
+        max_vertices * kDisplayBufferCount * sizeof(VitaGsVertex),
         SCE_GXM_MEMORY_ATTRIB_READ, &impl_->vbuf_uid));
     impl_->ibuf = static_cast<uint16_t *>(gpu_alloc(
         SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE,
@@ -420,9 +519,13 @@ void GxmBackend::begin_scene() {
         return;
     }
     impl_->vbuf_cursor = 0;
+    impl_->tex_cursor = 0;
+    impl_->frame_tex_count = 0;
     sceGxmBeginScene(
         impl_->context, 0, impl_->render_target, nullptr, nullptr,
-        impl_->syncs[impl_->back_idx], &impl_->surfaces[impl_->back_idx], nullptr);
+        impl_->syncs[impl_->back_idx], &impl_->surfaces[impl_->back_idx], &impl_->depth_surface);
+    sceGxmSetFrontDepthFunc(impl_->context, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(impl_->context, SCE_GXM_DEPTH_WRITE_DISABLED);
     impl_->bind_color_pipeline();
 }
 
@@ -430,18 +533,50 @@ void GxmBackend::draw_batches(const GifParser &parser) {
     if (!impl_) {
         return;
     }
-    const auto &verts = parser.vertices();
-    for (const auto &batch : parser.batches()) {
-        if (batch.vertex_count < 3u || batch.first_vertex + batch.vertex_count > verts.size()) {
+    draw_batch_list(
+        parser.vertices().data(),
+        parser.vertices().size(),
+        parser.batches().data(),
+        parser.batches().size(),
+        parser.vram().data());
+}
+
+void GxmBackend::draw_batch_list(const VitaGsVertex *vertices,
+                                 size_t vertex_count,
+                                 const VitaGsDrawBatch *batches,
+                                 size_t batch_count,
+                                 const uint8_t *vram,
+                                 const PredecodedTexture *predecoded,
+                                 size_t predecoded_count) {
+    if (!impl_ || !vertices || !batches) {
+        return;
+    }
+    for (size_t i = 0; i < batch_count; ++i) {
+        const auto &batch = batches[i];
+        if (batch.vertex_count < 3u || batch.first_vertex + batch.vertex_count > vertex_count) {
             continue;
         }
+        sceGxmSetFrontDepthFunc(
+            impl_->context,
+            batch.depth_test ? SCE_GXM_DEPTH_FUNC_LESS_EQUAL : SCE_GXM_DEPTH_FUNC_ALWAYS);
+        sceGxmSetFrontDepthWriteEnable(
+            impl_->context,
+            batch.depth_write ? SCE_GXM_DEPTH_WRITE_ENABLED : SCE_GXM_DEPTH_WRITE_DISABLED);
         if (batch.textured) {
-            impl_->bind_texture_pipeline(batch.tex, batch.vram_generation, parser.vram());
+            if (predecoded && batch.vram_generation < predecoded_count) {
+                impl_->bind_predecoded_texture(predecoded[batch.vram_generation]);
+            } else if (vram) {
+                impl_->bind_texture_pipeline(batch.tex, batch.vram_generation, vram, kPs2VramBytes);
+            } else {
+                impl_->bind_color_pipeline();
+            }
         } else {
             impl_->bind_color_pipeline();
         }
-        draw_triangles(verts.data() + batch.first_vertex, batch.vertex_count);
+        draw_triangles(vertices + batch.first_vertex, batch.vertex_count);
     }
+    sceGxmSetFrontDepthFunc(impl_->context, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(impl_->context, SCE_GXM_DEPTH_WRITE_DISABLED);
 }
 
 void GxmBackend::draw_triangles(const VitaGsVertex *vertices, size_t count) {
@@ -455,7 +590,8 @@ void GxmBackend::draw_triangles(const VitaGsVertex *vertices, size_t count) {
         return;
     }
 
-    VitaGsVertex *dst = impl_->vbuf + impl_->vbuf_cursor;
+    VitaGsVertex *frame_vbuf = impl_->vbuf + static_cast<size_t>(impl_->back_idx) * impl_->max_vertices;
+    VitaGsVertex *dst = frame_vbuf + impl_->vbuf_cursor;
     std::memcpy(dst, vertices, aligned_n * sizeof(VitaGsVertex));
     sceGxmSetVertexStream(impl_->context, 0, dst);
     sceGxmDraw(impl_->context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, impl_->ibuf, aligned_n);
@@ -466,18 +602,21 @@ void GxmBackend::clear_screen(uint32_t abgr) {
     if (!impl_) {
         return;
     }
-    // PowerVR SGX is a tiled renderer, so a quick fullscreen opaque quad is the
-    // cleanest and fastest way to wipe the tile color buffer.
+    // PowerVR SGX is a tiled renderer, so a quick fullscreen opaque quad with
+    // z = 1.0 and ALWAYS + DEPTH_WRITE_ENABLED wipes BOTH color and S8D24 depth!
+    sceGxmSetFrontDepthFunc(impl_->context, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(impl_->context, SCE_GXM_DEPTH_WRITE_ENABLED);
     impl_->bind_color_pipeline();
     const VitaGsVertex quad[6] = {
-        {-1.0f,  1.0f, 0.5f, 0.0f, 0.0f, abgr},
-        { 1.0f,  1.0f, 0.5f, 0.0f, 0.0f, abgr},
-        {-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, abgr},
-        { 1.0f,  1.0f, 0.5f, 0.0f, 0.0f, abgr},
-        { 1.0f, -1.0f, 0.5f, 0.0f, 0.0f, abgr},
-        {-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, abgr},
+        {-1.0f,  1.0f, 1.0f, 0.0f, 0.0f, abgr},
+        { 1.0f,  1.0f, 1.0f, 0.0f, 0.0f, abgr},
+        {-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, abgr},
+        { 1.0f,  1.0f, 1.0f, 0.0f, 0.0f, abgr},
+        { 1.0f, -1.0f, 1.0f, 0.0f, 0.0f, abgr},
+        {-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, abgr},
     };
     draw_triangles(quad, 6u);
+    sceGxmSetFrontDepthWriteEnable(impl_->context, SCE_GXM_DEPTH_WRITE_DISABLED);
 }
 
 void GxmBackend::draw_rgba_quad(const uint32_t *rgba,
@@ -497,15 +636,16 @@ void GxmBackend::draw_rgba_quad(const uint32_t *rgba,
     // PowerVR linear textures want an 8-pixel aligned stride (640 is already a multiple of 64,
     // so this is a single memcpy fast path for standard PS2 framebuffers).
     const uint32_t stride_px = (w + 7u) & ~7u;
-    if (stride_px * h * 4u > kTexStagingBytes) {
+    if (stride_px * h * 4u > kTexPoolPerFrame) {
         return;
     }
+    uint8_t *dst_tex = impl_->tex_mem + static_cast<size_t>(impl_->back_idx) * kTexPoolPerFrame;
 
     if (stride_px == tex_w) {
-        std::memcpy(impl_->tex_mem, rgba, static_cast<size_t>(stride_px) * h * 4u);
+        std::memcpy(dst_tex, rgba, static_cast<size_t>(stride_px) * h * 4u);
     } else {
         for (uint32_t y = 0; y < h; ++y) {
-            std::memcpy(impl_->tex_mem + static_cast<size_t>(y) * stride_px * 4u,
+            std::memcpy(dst_tex + static_cast<size_t>(y) * stride_px * 4u,
                         rgba + static_cast<size_t>(y) * tex_w,
                         static_cast<size_t>(w) * 4u);
         }
@@ -515,7 +655,7 @@ void GxmBackend::draw_rgba_quad(const uint32_t *rgba,
     // PS2 framebuffers with 0x80 or 0x00 alpha never show up dim or invisible haha.
     sceGxmTextureInitLinear(
         &impl_->active_gxm_tex,
-        impl_->tex_mem,
+        dst_tex,
         SCE_GXM_TEXTURE_FORMAT_X8U8U8U8_1BGR,
         w,
         h,
@@ -524,7 +664,6 @@ void GxmBackend::draw_rgba_quad(const uint32_t *rgba,
     sceGxmTextureSetMinFilter(&impl_->active_gxm_tex, SCE_GXM_TEXTURE_FILTER_LINEAR);
     sceGxmTextureSetUAddrMode(&impl_->active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
     sceGxmTextureSetVAddrMode(&impl_->active_gxm_tex, SCE_GXM_TEXTURE_ADDR_CLAMP);
-    impl_->has_cached_tex = false;
 
     sceGxmSetVertexProgram(impl_->context, impl_->tex_vp);
     sceGxmSetFragmentProgram(impl_->context, impl_->tex_fp);
@@ -574,6 +713,7 @@ void GxmBackend::shutdown() {
         sceGxmFinish(impl_->context);
         sceGxmDisplayQueueFinish();
     }
+    gpu_free(impl_->depth_uid);
     gpu_free(impl_->tex_uid);
     gpu_free(impl_->vbuf_uid);
     gpu_free(impl_->ibuf_uid);
@@ -609,6 +749,7 @@ bool GxmBackend::init(uint32_t) { return false; }
 void GxmBackend::shutdown() {}
 void GxmBackend::begin_scene() {}
 void GxmBackend::draw_batches(const GifParser &) {}
+void GxmBackend::draw_batch_list(const VitaGsVertex *, size_t, const VitaGsDrawBatch *, size_t, const uint8_t *, const PredecodedTexture *, size_t) {}
 void GxmBackend::draw_triangles(const VitaGsVertex *, size_t) {}
 void GxmBackend::clear_screen(uint32_t) {}
 void GxmBackend::draw_rgba_quad(const uint32_t *, uint32_t, uint32_t, float, float, float, float, float, float) {}
