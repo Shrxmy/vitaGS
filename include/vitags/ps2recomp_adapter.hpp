@@ -55,6 +55,7 @@ public:
         pending_batches_.clear();
         trx_active_ = false;
         trx_snapshot_ = GSTransferSnapshot{};
+        z_max_seen_ = 65535.0;
         vram_generation_++;
     }
 
@@ -106,22 +107,22 @@ public:
             // PS2 GS color channels peak at 0x80 for textured/modulate and 0xFF for solid;
             // scale alpha 0x80 -> 0xFF for sceGxm blending.
             const uint32_t scaled_a = std::min<uint32_t>(static_cast<uint32_t>(src.a) * 2u, 255u);
-            // PS2 uses larger-Z = closer (ZGEQUAL); normalize by the active ZBUF format
-            // (32-bit, 24-bit, or 16-bit) and invert into [0, 1] so sceGxm LESS_EQUAL matches!
-            // Without format-aware normalization, 32-bit Z values > 0xFFFFFF clamp to 1.0 and z-fight.
-            double z_max = 16777215.0;
-            switch (st.context.zbuf.psm & 0x0Fu) {
-                case 0x00u: z_max = 4294967295.0; break; // GS_PSMZ_32
-                case 0x01u: z_max = 16777215.0;   break; // GS_PSMZ_24
-                case 0x02u:
-                case 0x0Au: z_max = 65535.0;      break; // GS_PSMZ_16 / GS_PSMZ_16S
-                default:    z_max = 16777215.0;   break;
+            // PS2 uses larger-Z = closer (ZGEQUAL), and many PS2 games leave ZBUF.psm = PSMZ32
+            // while only feeding 16-bit or 24-bit Z into XYZ2! Auto-scaling the Z divisor
+            // (65535 -> 16777215 -> 4294967295) gives every game full 24-bit S8D24 precision
+            // and maps cleanly into [0.02, 0.98] — strictly away from the z=0.999 clear quad!
+            if (src.z > z_max_seen_) {
+                if (src.z > 16777215.0) {
+                    z_max_seen_ = 4294967295.0;
+                } else if (src.z > 65535.0) {
+                    z_max_seen_ = 16777215.0;
+                }
             }
-            const float norm_z = static_cast<float>(std::clamp(src.z / z_max, 0.0, 1.0));
+            const float norm_z = static_cast<float>(std::clamp(src.z / z_max_seen_, 0.0, 1.0));
             VitaGsVertex out{};
             out.x    = ((px / (fb_w * 0.5f)) - 1.0f) * kAspectX;
             out.y    = 1.0f - (py / (fb_h * 0.5f));
-            out.z    = 1.0f - norm_z;
+            out.z    = 0.98f - norm_z * 0.96f;
             out.u    = u;
             out.v    = v;
             out.rgba = static_cast<uint32_t>(src.r) |
@@ -182,8 +183,10 @@ public:
     }
 
     void LoadClut(const GSTex0Reg & /*tex0*/, const GSTexClutReg & /*texclut*/) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        vram_generation_++;
+        // LoadClut reads a palette from VRAM into GS's internal CLUT cache; it does NOT
+        // mutate VRAM, and `GsTextureDesc::operator==` already keys on cbp/cpsm/csm/csa!
+        // Bumping vram_generation_ here caused PSMCT32 draws (which write TEX0_1 every cube)
+        // to duplicate the exact same 256 KiB texture 27 times per frame and wrap CDRAM!
     }
 
     void BeginTransfer(const GSTransferCommand &command) override {
@@ -245,8 +248,10 @@ public:
     void Flush() override {}
 
     void TextureFlush() override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        vram_generation_++;
+        // GS TEXFLUSH only invalidates the GS hardware texel cache — it does NOT modify
+        // VRAM! Bumping vram_generation_ here causes games that emit TEXFLUSH before
+        // every draw call (like cubes_demo) to snapshot the exact same VRAM texture
+        // dozens of times per frame and wrap the 2 MiB CDRAM pool haha!
     }
 
     void Sync(GSSyncReason /*reason*/) override {}
@@ -421,6 +426,7 @@ private:
     std::vector<VitaGsVertex> render_vertices_;
     std::vector<VitaGsDrawBatch> render_batches_;
     std::vector<DecodedTexSnapshot> render_textures_;
+    double z_max_seen_ = 65535.0;
     bool explicit_commits_ = false;
 };
 
